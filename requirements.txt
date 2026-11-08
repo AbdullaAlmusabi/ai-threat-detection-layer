@@ -1,0 +1,15 @@
+# Core AI & Orchestration Framework
+langchain>=0.3.0
+langchain-core>=0.3.0
+langchain-openai>=0.3.0
+
+# LLM Provider SDK & Data Validation
+openai>=1.0.0
+pydantic>=2.0.0
+
+# HTTP & Network Utilities
+httpx>=0.25.0
+
+# Dashboard & Monitoring UI (Sprint 2 Ready)
+streamlit>=1.30.0
+pandas>=2.0.0
