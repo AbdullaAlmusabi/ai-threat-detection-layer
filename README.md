@@ -70,6 +70,8 @@ ai-threat-detection-layer/
 Clone the repository and install the required dependencies inside your local terminal:
 
 ```powershell
+# cloning the repo
+git clone https://github.com/AbdullaAlmusabi/ai-threat-detection-layer
 # Navigate to the project root directory
 cd ai-threat-detection-layer
 
