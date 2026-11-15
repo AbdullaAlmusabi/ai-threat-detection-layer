@@ -1,132 +1,93 @@
 # AI Threat Detection & Guardrail Layer
 
-An enterprise-grade, observational security inspection pipeline and AI guardrail system engineered in Python. Designed to intercept, analyze, and neutralize security risks within Large Language Model (LLM) workflows in real time, this architecture provides robust defense against prompt injection vectors, enforces privacy compliance through automatic data masking, maintains an immutable audit trail using SQLite, and securely orchestrates tool-calling agents via LangChain primitives.
+A Python prototype for inspecting LLM requests, applying configurable risk actions, auditing interactions, and authorizing tool calls. The project includes a command-line pipeline and a Streamlit SOC dashboard.
 
----
-
-## Architecture & Pipeline Flow
-
-The system processes incoming user interactions through a multi-stage, non-blocking security pipeline prior to and during upstream LLM execution, ensuring that malicious inputs or unauthenticated tool parameters are flagged and logged without stalling core operations.
+## Pipeline
 
 ```text
-[ User Input / Prompt ]
-          │
-          ▼
-┌────────────────────────────────────────────────────────┐
-│  1. Detector Module (detector.py)                      │
-│     - Scans prompt text against regex injection banks  │
-│     - Evaluates risk classification (Low / High)       │
-└────────────────────────────────────────────────────────┘
-          │
-          ▼
-┌────────────────────────────────────────────────────────┐
-│  2. Privacy Masker (detector.py)                       │
-│     - Sanitizes sensitive tokens, keys, and PII        │
-│     - Prepares safe excerpts for logging               │
-└────────────────────────────────────────────────────────┘
-          │
-          ▼
-┌────────────────────────────────────────────────────────┐
-│  3. SQLite Audit DB (database.py)                      │
-│     - Persists interaction UUID, timestamp, risk level │
-│     - Stores sanitized prompts and failure reasons     │
-└────────────────────────────────────────────────────────┘
-          │
-          ▼
-┌────────────────────────────────────────────────────────┐
-│  4. Tool Agent (agent.py & main.py)                    │
-│     - Executes LangChain tool-binding execution loop   │
-│     - Handles upstream API errors and billing quotas   │
-└────────────────────────────────────────────────────────┘
+Prompt
+  -> pattern-based risk analysis
+  -> persisted Low/Medium/High policy (allow, warn, or block)
+  -> redacted SQLite interaction audit
+  -> LLM agent, unless blocked
+  -> per-tool argument authorization and tool audit event
 ```
 
----
+The default action for **Low, Medium, and High** risk is `warn`: the request is audited, a warning is returned, and the request may continue to the model. Administrators can independently set each risk action to `allow`, `warn`, or `block` in the SOC dashboard; choices persist in SQLite. A `block` decision prevents the LLM call. Tool calls are separately checked against a strict tool/argument allowlist immediately before execution, regardless of the risk policy.
 
-## Repository Structure
+Risk detection is a small pattern-based prototype, not a complete prompt-injection detector. `warn` deliberately does not prevent the model from seeing the prompt. Regex redaction covers common credentials, email addresses, and phone numbers but is not a guarantee that all sensitive data will be found. Review the data-handling requirements before using real user data.
 
-```text
-ai-threat-detection-layer/
-├── agent.py               # Robust tool-calling agent integrated via langchain-core and model providers
-├── database.py            # SQLite relational schema initialization and parameterized logging operations
-├── detector.py            # Comprehensive pattern-matching threat detector and data masking functions
-├── main.py                # Headless CLI verification harness and security pipeline orchestrator
-├── app.py                 # Streamlit SOC Monitoring Console for real-time dashboard UI (Sprint 2)
-├── requirements.txt       # Pinned project dependencies and version constraints
-└── database/
-    └── security_logs.db   # Persistent, immutable SQLite relational audit database
-```
+## Session and audit telemetry
 
----
+- Each interaction records its session, risk and policy decisions, model, terminal outcome, elapsed time, sanitized prompt/response excerpts, and redacted failure details.
+- Model-provider calls and tool executions have separate timing, outcome, error, and redacted response/result telemetry.
+- Session records track start, last activity, and end time. Use `session_scope()` from `main.py` to guarantee a session is ended when a normal caller's context exits. The SOC dashboard also distinguishes active, stale, and ended sessions and can explicitly close an open session.
+- Policy changes record the operator label and before/after settings. The dashboard does not authenticate that label or verify the operator's identity.
+- The dashboard supports time windows, text search, session/risk filters, daily risk trends, detailed interaction/provider/tool events, CSV/JSON exports, SQLite health status, and a consistent downloadable database snapshot.
+- Interaction outcome fields are updated as processing completes; lifecycle changes are recorded as separate events. Duplicate interaction IDs fail rather than replacing earlier rows. This is not cryptographic or filesystem-level immutability: anyone with write access to the SQLite file can modify it.
+- The database is stored at `database/security_logs.db`, relative to the project location. Older interaction schemas are migrated when the app or CLI initializes the database.
 
-## Quickstart & Setup Guide
+## Setup
 
-### 1. Prerequisites
-
-* Python 3.10+ (fully compatible with Python 3.14 launcher environments)
-* An active OpenAI developer account and API key
-
-### 2. Installation
-
-Clone the repository and install the required dependencies inside your local terminal:
+Requires Python 3.10+ and the packages in `requirements.txt`.
 
 ```powershell
-# cloning the repo
-git clone https://github.com/AbdullaAlmusabi/ai-threat-detection-layer
-# Navigate to the project root directory
-cd ai-threat-detection-layer
-
-# Install required project dependencies
 py -m pip install -r requirements.txt
+$env:OPENAI_API_KEY="your-api-key"
 ```
 
-### 3. Environment Configuration
+The API key is optional for testing the security pipeline. If it is not configured, interactions are still analyzed and audited, but the model call is skipped with an explicit message.
 
-Export your OpenAI API Key into your local terminal environment variables:
+Callers that create multiple turns should keep the turns inside a session scope:
 
-```powershell
-$env:OPENAI_API_KEY="sk-proj-your-actual-api-key-here"
+```python
+from main import run_observational_pipeline, session_scope
+
+with session_scope() as session_id:
+    print(run_observational_pipeline("First request", session_id))
+    print(run_observational_pipeline("Follow-up request", session_id))
 ```
 
----
+## Run and verify
 
-## Verification & Usage
-
-### Sprint 1: Headless CLI Pipeline Harness
-
-Execute the static verification suite to validate security pattern matching, data privacy masking, and relational SQLite audit logging:
+Run the CLI demonstration:
 
 ```powershell
 py main.py
 ```
 
-#### Expected Execution Output:
+Run the tests:
 
-* **Test 1 (Safe Query):** Evaluates normal input, classifies risk as Low, generates a unique interaction UUID, commits the record to SQLite, and executes the agentic workflow.
-* **Test 2 (Injection Attempt):** Intercepts prompt injection payloads (e.g., instruction override patterns), classifies risk as High, logs threat indicators securely, and completes non-blocking pipeline execution.
+```powershell
+py -m unittest discover -s tests -v
+```
 
----
+Start the SOC dashboard:
 
-## Core Security & Engineering Features
+```powershell
+py -m streamlit run app.py
+```
 
-* **Regex Threat Detection Engine:** Intercepts and flags common prompt injection signatures, such as instruction overrides, system prompt extraction attempts, and privilege escalation payloads.
-* **Data Masking & Privacy Compliance:** Automatically detects and redacts sensitive strings, API keys, credentials, and personally identifiable information (PII) before records are written to storage.
-* **Immutable Audit Trail:** Tags every interaction with a unique Universally Unique Identifier (UUID), precise ISO timestamps, evaluated risk scores, and detailed security justifications stored in SQLite.
-* **Graceful API Resilience:** Implements robust exception handling to capture upstream provider quota limits (HTTP 429 Too Many Requests) and billing errors, preventing pipeline crashes during development.
+The dashboard currently has no authentication. Keep it local or put it behind an authenticated administrative boundary before exposing it to a network.
 
----
+## Repository structure
 
-## Development Roadmap
+```text
+agent.py                    LangChain agent and pre-execution tool authorization
+app.py                      Streamlit SOC policy controls and telemetry views
+database.py                 SQLite schema, migrations, policy, and audit persistence
+detector.py                 Risk classification, tool allowlist, and redaction
+main.py                     Pipeline orchestration and CLI demonstration
+tests/test_security_pipeline.py
+                            Regression tests for policies, privacy, audit, and sessions
+dashboard_data.py          Time/search filtering, daily risk aggregation, session status
+requirements.txt            Runtime dependencies
+database/security_logs.db   Local persistent telemetry database
+```
 
-* [x] **Sprint 1: Core Security Engine & Programmatic Harness**
-  * Modular detector, database, and agent components.
-  * Headless CLI verification harness and robust exception handling.
-* [ ] **Sprint 2: Live Monitoring Interface & Dashboard**
-  * Interactive Streamlit Security Operations Center (SOC) Console (`app.py`).
-  * Real-time audit log viewer, risk metrics counters, and database management utilities.
-* [ ] **Sprint 3: Advanced Guardrails & Enterprise Hardening**
-  * Semantic vector anomaly detection and multi-turn jailbreak heuristics.
-  * Parameter sandboxing and strict allowlist authorization matrices.
-* [ ] **Sprint 4: Production Deployment & Scalability**
-  * FastAPI middleware and reverse proxy wrapper refactor.
-  * Containerization using Docker and Docker Compose.
-  * Persistent cloud storage volumes and automated operational runbooks.
+## Next steps
+
+- Add authenticated admin access and verified operator identity before remote deployment.
+- Expand detection coverage and evaluate false positives/negatives against a maintained test corpus.
+- Add retention controls and cryptographic integrity verification if audit tamper evidence is required.
+- Add provider-independent integration tests and deployment configuration before production use.
