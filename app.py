@@ -23,14 +23,14 @@ def load_audit_logs() -> pd.DataFrame:
     """Fetches all audit logs from the SQLite database into a Pandas DataFrame."""
     try:
         conn = sqlite3.connect(DB_PATH)
-        # Assuming your table is named 'audit_logs' based on standard schema design
-        query = "SELECT * FROM audit_logs ORDER BY timestamp DESC"
+        # Query your actual table and order by timestamp
+        query = "SELECT * FROM interactions ORDER BY timestamp DESC"
         df = pd.read_sql(query, conn)
         conn.close()
         return df
     except Exception as e:
-        # Return an empty DataFrame with expected columns if table/DB doesn't exist yet
-        return pd.DataFrame(columns=["id", "timestamp", "risk_level", "prompt", "tool_name", "reasons"])
+        # Fallback empty dataframe matching your exact schema columns
+        return pd.DataFrame(columns=["id", "timestamp", "prompt_excerpt", "risk_level", "alert_reason"])
 
 # --- Dashboard Header ---
 st.title("🛡️ AI Security Operations Center (SOC)")
@@ -91,10 +91,9 @@ else:
         column_config={
             "id": "Interaction UUID",
             "timestamp": "Timestamp (UTC)",
+            "prompt_excerpt": "Sanitized Prompt Excerpt",
             "risk_level": "Risk Evaluation",
-            "prompt": "Sanitized Prompt",
-            "tool_name": "Target Tool",
-            "reasons": "Security Justification / Reason"
+            "alert_reason": "Security Justification / Reason"
         }
     )
     
