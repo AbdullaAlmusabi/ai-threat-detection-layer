@@ -23,13 +23,11 @@ def load_audit_logs() -> pd.DataFrame:
     """Fetches all audit logs from the SQLite database into a Pandas DataFrame."""
     try:
         conn = sqlite3.connect(DB_PATH)
-        # Query your actual table and order by timestamp
         query = "SELECT * FROM interactions ORDER BY timestamp DESC"
         df = pd.read_sql(query, conn)
         conn.close()
         return df
     except Exception as e:
-        # Fallback empty dataframe matching your exact schema columns
         return pd.DataFrame(columns=["id", "timestamp", "prompt_excerpt", "risk_level", "alert_reason"])
 
 # --- Dashboard Header ---
@@ -83,7 +81,6 @@ st.subheader("📋 Real-Time Immutable Audit Trail")
 if filtered_df.empty:
     st.info("No security audit logs found in `database/security_logs.db`. Run `py main.py` to generate test telemetry.")
 else:
-    # Color code risk levels for readability in the table or dataframe display
     st.dataframe(
         filtered_df,
         use_container_width=True,
@@ -108,13 +105,12 @@ else:
         with col_a:
             st.markdown(f"**Timestamp:** `{record['timestamp']}`")
             st.markdown(f"**Risk Level:** `{record['risk_level']}`")
-            st.markdown(f"**Invoked Tool:** `{record['tool_name'] if record['tool_name'] else 'None'}`")
         with col_b:
             st.markdown(f"**Security Evaluation Reason:**")
-            st.info(record['reasons'])
+            st.info(record['alert_reason'])
             
         st.markdown(f"**Captured Prompt Excerpt:**")
-        st.code(record['prompt'], language="text")
+        st.code(record['prompt_excerpt'], language="text")
 
 # --- Footer Info ---
 st.markdown("---")
