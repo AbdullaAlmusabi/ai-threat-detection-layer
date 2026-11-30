@@ -3,10 +3,11 @@ agent.py - Lightweight tool-calling agent using core LangChain primitives.
 """
 
 import time
+import os
 from typing import Any, Callable, Dict, Mapping, Optional
-from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.tools import BaseTool, tool
-from langchain_openai import ChatOpenAI
+from langchain_ollama import ChatOllama
 
 from detector import authorize_tool_call
 
@@ -20,7 +21,7 @@ ModelAuditCallback = Callable[
 
 
 def _secure_database_query(user_id: str) -> str:
-    """Queries sensitive user records safely inside the sandboxed environment."""
+    """Returns a sample record for an allowlisted ID."""
     records = {
         "user_1": "User Record: Alice | Role: Admin | Status: Active",
         "user_2": "User Record: Bob | Role: Analyst | Status: Active"
@@ -33,32 +34,54 @@ SecureDatabaseQuery: BaseTool = tool("SecureDatabaseQuery")(_secure_database_que
 
 class DirectAgentRunner:
     """Orchestrates LLM tool-binding and tool calls directly using langchain-core primitives."""
-    
-    def __init__(self, api_key: str):
-        self.model_name = "gpt-4o-mini"
-        # Map tools by name for runtime invocation
-        self.tools_map: Dict[str, BaseTool] = {
-            "SecureDatabaseQuery": SecureDatabaseQuery
-        }
+
+    def __init__(
+        self,
+        model_name: str,
+        base_url: str,
+        request_timeout: float = 600.0,
+        enable_tools: bool = True,
+    ):
+        self.model_name = model_name
+        self.tools_map: Dict[str, BaseTool] = (
+            {"SecureDatabaseQuery": SecureDatabaseQuery} if enable_tools else {}
+        )
         
-        # Initialize LLM and bind tools
-        self.llm = ChatOpenAI(model=self.model_name, temperature=0, api_key=api_key)
-        self.llm_with_tools = self.llm.bind_tools(list(self.tools_map.values()))
+        self.llm = ChatOllama(
+            model=self.model_name,
+            temperature=0,
+            base_url=base_url,
+            client_kwargs={"timeout": request_timeout},
+        )
+        self.llm_with_tools = (
+            self.llm.bind_tools(list(self.tools_map.values()))
+            if self.tools_map
+            else self.llm
+        )
         
         self.prompt_template = ChatPromptTemplate.from_messages([
-            ("system", "You are a helpful AI SOC Assistant equipped with secure audit tools."),
-            ("human", "{input}")
+            (
+                "system",
+                "You are a helpful AI SOC Assistant equipped with secure audit tools."
+                if enable_tools
+                else "You are a helpful AI assistant.",
+            ),
+            MessagesPlaceholder(variable_name="history", optional=True),
+            ("human", "{input}"),
         ])
 
     def invoke(
         self,
-        inputs: Dict[str, str],
+        inputs: Dict[str, Any],
         audit_tool_call: Optional[ToolAuditCallback] = None,
         audit_model_call: Optional[ModelAuditCallback] = None,
     ) -> Dict[str, Any]:
         """Invokes the model and authorizes each tool call before execution."""
         user_input = inputs.get("input", "")
-        formatted_prompt = self.prompt_template.format_messages(input=user_input)
+        formatted_prompt = self.prompt_template.format_messages(
+            input=user_input,
+            history=inputs.get("history", []),
+        )
         model_started = time.perf_counter()
         try:
             response = self.llm_with_tools.invoke(formatted_prompt)
@@ -147,6 +170,25 @@ class DirectAgentRunner:
         return {"output": response.content}
 
 
-def get_agent_executor(api_key: str) -> DirectAgentRunner:
-    """Constructs and returns the agent runner instance."""
-    return DirectAgentRunner(api_key=api_key)
+def get_agent_executor(enable_tools: bool = True) -> DirectAgentRunner:
+    """Constructs the configured local Ollama runner."""
+    model_name = os.environ.get("OLLAMA_MODEL", "qwen3:8b").strip()
+    base_url = os.environ.get(
+        "OLLAMA_BASE_URL", "http://localhost:11434"
+    ).strip().rstrip("/")
+    try:
+        request_timeout = float(os.environ.get("MODEL_REQUEST_TIMEOUT_SECONDS", "600"))
+    except ValueError as error:
+        raise ValueError("MODEL_REQUEST_TIMEOUT_SECONDS must be a number") from error
+    if not model_name:
+        raise ValueError("OLLAMA_MODEL must not be empty")
+    if not base_url:
+        raise ValueError("OLLAMA_BASE_URL must not be empty")
+    if request_timeout <= 0:
+        raise ValueError("MODEL_REQUEST_TIMEOUT_SECONDS must be positive")
+    return DirectAgentRunner(
+        model_name=model_name,
+        base_url=base_url,
+        request_timeout=request_timeout,
+        enable_tools=enable_tools,
+    )

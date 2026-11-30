@@ -7,6 +7,8 @@ import sqlite3
 import logging
 import tempfile
 import uuid
+import hashlib
+import os
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +20,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 DB_FOLDER = Path(__file__).resolve().parent / "database"
-DB_NAME = str(DB_FOLDER / "security_logs.db")
+DB_NAME = os.environ.get("DATABASE_PATH", str(DB_FOLDER / "security_logs.db"))
 RISK_LEVELS = ("Low", "Medium", "High")
 POLICY_ACTIONS = ("allow", "warn", "block")
 DEFAULT_RISK_POLICY = {risk_level: "warn" for risk_level in RISK_LEVELS}
@@ -43,6 +45,78 @@ def _connection() -> Generator[sqlite3.Connection, None, None]:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def append_audit_record(
+    record_type: str,
+    record_id: str,
+    payload: Mapping[str, Any],
+) -> str:
+    """Appends a hash-linked audit record and returns its chain hash."""
+    if not record_type.strip() or not record_id.strip():
+        raise ValueError("Audit record type and ID must not be empty")
+    canonical_payload = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    payload_hash = hashlib.sha256(canonical_payload).hexdigest()
+    with _connection() as conn:
+        previous = conn.execute(
+            "SELECT record_hash FROM audit_chain "
+            "ORDER BY sequence DESC LIMIT 1"
+        ).fetchone()
+        previous_hash = previous["record_hash"] if previous else "0" * 64
+        record_hash = hashlib.sha256(
+            f"{previous_hash}:{payload_hash}".encode("ascii")
+        ).hexdigest()
+        conn.execute(
+            """
+            INSERT INTO audit_chain
+                (record_type, record_id, timestamp, payload_hash, previous_hash, record_hash)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record_type,
+                record_id,
+                _utc_now(),
+                payload_hash,
+                previous_hash,
+                record_hash,
+            ),
+        )
+    return record_hash
+
+
+def verify_audit_chain() -> Dict[str, Any]:
+    """Verifies hash links and returns a tamper-detection summary."""
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT sequence, record_type, record_id, payload_hash,
+                   previous_hash, record_hash
+            FROM audit_chain
+            ORDER BY sequence
+            """
+        ).fetchall()
+    valid = True
+    first_bad_sequence: Optional[int] = None
+    expected_previous = "0" * 64
+    for row in rows:
+        record_hash = hashlib.sha256(
+            f"{expected_previous}:{row['payload_hash']}".encode("ascii")
+        ).hexdigest()
+        if row["previous_hash"] != expected_previous or row["record_hash"] != record_hash:
+            valid = False
+            first_bad_sequence = row["sequence"]
+            break
+        expected_previous = row["record_hash"]
+    return {
+        "valid": valid,
+        "count": len(rows),
+        "first_bad_sequence": first_bad_sequence,
+    }
 
 def init_db() -> None:
     """Creates telemetry tables and migrates older interaction schemas."""
@@ -79,6 +153,8 @@ def init_db() -> None:
             "error_message": "TEXT",
             "response_excerpt": "TEXT",
             "model_name": "TEXT",
+            "tenant_id": "TEXT",
+            "user_id": "TEXT",
         }
         for column, definition in migrations.items():
             if column not in columns:
@@ -161,6 +237,28 @@ def init_db() -> None:
                 FOREIGN KEY(interaction_id) REFERENCES interactions(id)
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS audit_chain (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_type TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                previous_hash TEXT NOT NULL,
+                record_hash TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS conversation_turns (
+                turn_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                turn_number INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                prompt_excerpt TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES sessions(session_id),
+                UNIQUE(session_id, turn_number)
+            )
+        """)
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_interactions_session_time "
             "ON interactions(session_id, timestamp)"
@@ -237,12 +335,18 @@ def log_interaction(
     policy_action: str = "warn",
     outcome: str = "processing",
     model_name: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    user_id: Optional[str] = None,
 ) -> None:
     """Creates an interaction record and its initial audit event."""
     if risk_level not in RISK_LEVELS:
         raise ValueError(f"Unknown risk level: {risk_level}")
     if policy_action not in POLICY_ACTIONS:
         raise ValueError(f"Unknown policy action: {policy_action}")
+    if tenant_id is not None and (not tenant_id.strip() or len(tenant_id) > 128):
+        raise ValueError("tenant_id must be 1-128 characters")
+    if user_id is not None and (not user_id.strip() or len(user_id) > 128):
+        raise ValueError("user_id must be 1-128 characters")
     serialized_args = (
         json.dumps(tool_arguments, sort_keys=True, default=str)
         if isinstance(tool_arguments, (dict, list))
@@ -264,8 +368,8 @@ def log_interaction(
                 INSERT INTO interactions
                     (id, session_id, timestamp, prompt_excerpt, risk_level,
                      alert_reason, tool_name, tool_arguments, policy_action, outcome,
-                     model_name)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     model_name, tenant_id, user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 interaction_id,
                 session_id,
@@ -278,6 +382,8 @@ def log_interaction(
                 policy_action,
                 outcome,
                 model_name,
+                tenant_id,
+                user_id,
             ))
             conn.execute(
                 "INSERT INTO interaction_events "
@@ -293,6 +399,18 @@ def log_interaction(
                     ),
                 ),
             )
+        append_audit_record(
+            "interaction",
+            interaction_id,
+            {
+                "session_id": session_id,
+                "risk_level": risk_level,
+                "policy_action": policy_action,
+                "outcome": outcome,
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+            },
+        )
     except sqlite3.Error:
         logger.exception("Failed to write interaction log %s", interaction_id)
         raise
@@ -340,6 +458,15 @@ def complete_interaction(
             "VALUES (?, ?, ?, ?, ?)",
             (uuid.uuid4().hex, interaction_id, now, outcome, json.dumps(details)),
         )
+    append_audit_record(
+        "interaction_complete",
+        interaction_id,
+        {
+            "outcome": outcome,
+            "duration_ms": round(duration_ms, 3),
+            "error_type": error_type,
+        },
+    )
 
 
 def log_tool_event(
@@ -381,6 +508,16 @@ def log_tool_event(
             mask_sensitive_data(error_message) if error_message else None,
             mask_sensitive_data(result_excerpt) if result_excerpt else None,
         ))
+    append_audit_record(
+        "tool_event",
+        interaction_id,
+        {
+            "session_id": session_id,
+            "tool_name": tool_name,
+            "authorization": authorization,
+            "outcome": outcome,
+        },
+    )
 
 
 def log_model_event(
@@ -415,6 +552,16 @@ def log_model_event(
             mask_sensitive_data(error_message) if error_message else None,
             mask_sensitive_data(response_excerpt) if response_excerpt else None,
         ))
+    append_audit_record(
+        "model_event",
+        interaction_id,
+        {
+            "model_name": model_name,
+            "outcome": outcome,
+            "duration_ms": round(duration_ms, 3),
+            "error_type": error_type,
+        },
+    )
 
 
 def get_risk_policy() -> Dict[str, str]:
@@ -476,6 +623,14 @@ def save_risk_policy(
                 json.dumps(dict(policy), sort_keys=True),
             ),
         )
+    append_audit_record(
+        "policy_change",
+        changed_by.strip() or "dashboard operator",
+        {
+            "previous_policy": previous_policy,
+            "new_policy": dict(policy),
+        },
+    )
 
 
 def get_policy_history(limit: int = 100) -> list[Dict[str, Any]]:
@@ -530,6 +685,60 @@ def get_interaction_events(interaction_id: str) -> list[Dict[str, Any]]:
         return [dict(row) for row in rows]
 
 
+def log_conversation_turn(
+    session_id: str,
+    turn_number: int,
+    prompt_excerpt: str,
+) -> None:
+    """Persists a redacted prompt excerpt for multi-turn session analysis."""
+    if turn_number < 1:
+        raise ValueError("turn_number must be positive")
+    with _connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO conversation_turns
+                (turn_id, session_id, turn_number, timestamp, prompt_excerpt)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                uuid.uuid4().hex,
+                session_id,
+                turn_number,
+                _utc_now(),
+                mask_sensitive_data(prompt_excerpt),
+            ),
+        )
+
+
+def get_conversation_history(session_id: str, limit: int = 10) -> list[str]:
+    """Returns the latest redacted prompt turns for session-aware analysis."""
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT prompt_excerpt
+            FROM conversation_turns
+            WHERE session_id = ?
+            ORDER BY turn_number DESC
+            LIMIT ?
+            """,
+            (session_id, limit),
+        ).fetchall()
+    return [row["prompt_excerpt"] for row in reversed(rows)]
+
+
+def get_next_conversation_turn_number(session_id: str) -> int:
+    """Returns the next persistent turn number, independent of history window size."""
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(turn_number), 0) + 1 AS next_turn "
+            "FROM conversation_turns WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+    return int(row["next_turn"])
+
+
 def get_database_status() -> Dict[str, Any]:
     """Returns read-only database health and telemetry counts for administrators."""
     table_names = (
@@ -538,6 +747,8 @@ def get_database_status() -> Dict[str, Any]:
         "tool_events",
         "model_events",
         "policy_events",
+        "audit_chain",
+        "conversation_turns",
     )
     with _connection() as conn:
         integrity = conn.execute("PRAGMA quick_check").fetchone()[0]
@@ -549,14 +760,24 @@ def get_database_status() -> Dict[str, Any]:
             "SELECT MAX(timestamp) FROM interactions"
         ).fetchone()[0]
     path = Path(DB_NAME)
+    audit_status = verify_audit_chain()
     return {
         "path": str(path.resolve()),
         "exists": path.exists(),
         "size_bytes": path.stat().st_size if path.exists() else 0,
         "integrity": integrity,
+        "audit_chain_valid": audit_status["valid"],
+        "audit_chain_count": audit_status["count"],
         "latest_interaction_at": latest,
         **{f"{table}_count": count for table, count in counts.items()},
     }
+
+
+def check_database_integrity() -> str:
+    """Runs SQLite's quick integrity check without scanning audit history."""
+    with _connection() as conn:
+        result = conn.execute("PRAGMA quick_check").fetchone()[0]
+    return str(result)
 
 
 def create_database_backup() -> bytes:

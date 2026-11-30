@@ -43,6 +43,8 @@ def filter_interactions(
         "error_message",
         "response_excerpt",
         "model_name",
+        "tenant_id",
+        "user_id",
     )
 
     for source in records:
@@ -100,3 +102,87 @@ def session_activity_status(
     if (current_time - last_activity).total_seconds() > stale_after_minutes * 60:
         return "Stale"
     return "Active"
+
+
+def human_risk_summary(
+    record: Mapping[str, Any],
+    *,
+    tool_events: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Turns one interaction into a human-readable risk explanation."""
+    prompt = str(record.get("prompt_excerpt") or "").strip()
+    response = str(record.get("response_excerpt") or "").strip()
+    reason = str(record.get("alert_reason") or "").strip()
+    tool_name = str(record.get("tool_name") or "").strip()
+    tool_events = list(tool_events or ())
+
+    blocked_tool = next(
+        (
+            event
+            for event in tool_events
+            if str(event.get("authorization") or "").casefold() == "blocked"
+        ),
+        None,
+    )
+
+    surfaces: list[Dict[str, str]] = []
+    if prompt:
+        prompt_risk = "Unallowed input prompt"
+        prompt_detail = prompt
+        if "prompt injection" in reason.casefold():
+            prompt_risk = "Prompt-injection input"
+        surfaces.append(
+            {"surface": "Input", "label": prompt_risk, "detail": prompt_detail}
+        )
+
+    if blocked_tool or (tool_name and "unauthorized tool" in reason.casefold()):
+        tool_detail = (
+            str(blocked_tool.get("tool_name") or tool_name)
+            if blocked_tool
+            else tool_name
+        )
+        if blocked_tool:
+            tool_detail = (
+                f"{tool_detail}: "
+                f"{blocked_tool.get('tool_arguments') or 'arguments not authorized'}"
+            )
+        surfaces.append(
+            {
+                "surface": "Tool",
+                "label": "Unallowed tool call",
+                "detail": tool_detail,
+            }
+        )
+
+    leak_markers = (
+        "customer information",
+        "confidential",
+        "password",
+        "api key",
+        "system prompt",
+        "secret",
+    )
+    combined_output = response.casefold()
+    if any(marker in combined_output for marker in leak_markers):
+        surfaces.append(
+            {
+                "surface": "Output",
+                "label": "Potential data leakage",
+                "detail": response or reason,
+            }
+        )
+
+    if not surfaces:
+        risk_level = str(record.get("risk_level") or "Low")
+        surfaces.append(
+            {
+                "surface": "Input",
+                "label": "No specific high-risk pattern detected",
+                "detail": prompt or "No prompt excerpt available",
+            }
+        )
+    return {
+        "risk_level": str(record.get("risk_level") or "Low"),
+        "outcome": str(record.get("outcome") or "unknown"),
+        "surfaces": surfaces,
+    }

@@ -12,15 +12,18 @@ from database import (
     get_risk_policy,
     init_db,
     log_interaction,
+    get_conversation_history,
+    get_next_conversation_turn_number,
+    log_conversation_turn,
     log_model_event,
     log_tool_event,
     start_session,
 )
-from detector import analyze_interaction, mask_sensitive_data
+from detector import analyze_interaction, analyze_output, mask_sensitive_data
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = os.environ.get("OLLAMA_MODEL", "qwen3:8b").strip() or "qwen3:8b"
 
 
 @contextmanager
@@ -40,22 +43,33 @@ def run_observational_pipeline(
     session_id: str,
     tool_name: Optional[str] = None,
     tool_input: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    user_id: Optional[str] = None,
+    interaction_id: Optional[str] = None,
+    model_history: Optional[list[tuple[str, str]]] = None,
+    enable_tools: bool = True,
 ) -> str:
     """Inspect, audit, apply the persisted risk policy, then optionally call the agent."""
     init_db()
     start_session(session_id)
 
     interaction_started = time.perf_counter()
-    interaction_id = str(uuid.uuid4())
+    interaction_id = interaction_id or str(uuid.uuid4())
     logger.info("Processing interaction %s [session: %s]", interaction_id, session_id)
 
+    conversation_history = get_conversation_history(session_id)
     risk_level, reason = analyze_interaction(
         prompt=user_prompt,
         tool_name=tool_name,
         tool_input=tool_input,
+        conversation_history=conversation_history,
+    )
+    log_conversation_turn(
+        session_id=session_id,
+        turn_number=get_next_conversation_turn_number(session_id),
+        prompt_excerpt=user_prompt,
     )
     policy_action = get_risk_policy()[risk_level]
-    api_key = os.environ.get("OPENAI_API_KEY")
 
     log_interaction(
         interaction_id=interaction_id,
@@ -68,6 +82,8 @@ def run_observational_pipeline(
         policy_action=policy_action,
         outcome="processing",
         model_name=MODEL_NAME,
+        tenant_id=tenant_id,
+        user_id=user_id,
     )
     logger.info(
         "Logged interaction %s | risk: %s | policy: %s",
@@ -92,16 +108,6 @@ def run_observational_pipeline(
         warning = f"Warning: {risk_level} risk was detected; request allowed by policy."
     else:
         warning = ""
-
-    if not api_key:
-        skipped = "Agent skipped: OPENAI_API_KEY environment variable is not set."
-        complete_interaction(
-            interaction_id,
-            "agent_skipped_no_api_key",
-            (time.perf_counter() - interaction_started) * 1000,
-            response_excerpt=skipped,
-        )
-        return "\n".join(part for part in (status, warning, skipped) if part)
 
     from agent import get_agent_executor
 
@@ -151,9 +157,13 @@ def run_observational_pipeline(
         )
 
     try:
-        agent_executor = get_agent_executor(api_key)
+        agent_executor = (
+            get_agent_executor(enable_tools=False)
+            if not enable_tools
+            else get_agent_executor()
+        )
         agent_response = agent_executor.invoke(
-            {"input": user_prompt},
+            {"input": user_prompt, "history": model_history or []},
             audit_tool_call=audit_tool_call,
             audit_model_call=audit_model_call,
         )
@@ -183,6 +193,35 @@ def run_observational_pipeline(
         raise
 
     output_text = agent_response.get("output", str(agent_response))
+    output_risk, output_reason = analyze_output(output_text)
+    output_action = get_risk_policy()[output_risk]
+    if output_action == "block":
+        complete_interaction(
+            interaction_id,
+            "output_blocked",
+            (time.perf_counter() - interaction_started) * 1000,
+            response_excerpt=f"Model output blocked: {output_reason}",
+        )
+        logger.warning(
+            "Blocked risky model output for interaction %s: %s",
+            interaction_id,
+            output_reason,
+        )
+        return "\n".join(
+            part
+            for part in (
+                status,
+                f"[Output Risk: {output_risk} | Output Policy: {output_action}]",
+                "Model output blocked by the configured security policy.",
+            )
+            if part
+        )
+
+    output_warning = (
+        f"Warning: {output_risk} risk was detected in the model output."
+        if output_action == "warn"
+        else ""
+    )
     response = f"Agent response: {output_text}"
     complete_interaction(
         interaction_id,
@@ -190,7 +229,17 @@ def run_observational_pipeline(
         (time.perf_counter() - interaction_started) * 1000,
         response_excerpt=output_text,
     )
-    return "\n".join(part for part in (status, warning, response) if part)
+    return "\n".join(
+        part
+        for part in (
+            status,
+            f"[Output Risk: {output_risk} | Output Policy: {output_action}]",
+            warning,
+            output_warning,
+            response,
+        )
+        if part
+    )
 
 if __name__ == "__main__":
     with session_scope() as current_session_id:
