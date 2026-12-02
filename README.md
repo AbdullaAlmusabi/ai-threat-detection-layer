@@ -2,20 +2,59 @@
 
 A Python security layer for inspecting LLM requests, applying configurable risk actions, auditing interactions, and authorizing tool calls. It includes a command-line pipeline, an authenticated FastAPI gateway, and a Streamlit SOC dashboard.
 
+## Quick start: Docker demo on Windows
+
+The recommended demo deployment uses Docker for Ollama inference, Llama Guard, the guarded API, and the SOC dashboard. Python and a host Ollama installation are not required for this deployment. Ollama Desktop is an optional chat client.
+
+Prerequisites: Docker Desktop installed and running, PowerShell, internet access for the first image/model downloads, and enough disk space for the configured models. From a fresh clone:
+
+```powershell
+git clone https://github.com/AbdullaAlmusabi/ai-threat-detection-layer.git
+Set-Location ai-threat-detection-layer
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-demo.ps1
+```
+
+The launcher creates an ignored `.env` with a random local API token, builds and starts the Compose services, downloads configured models only if they are missing, and waits for the guarded API to become ready. It then preloads the configured generation and Guard models without sending a chat prompt. Ollama is configured to keep up to two models resident and process one request at a time; the `qwen3:4b` default is chosen so both can fit on the project's 8 GB GPU. Existing `.env` model selections are preserved. If both an NVIDIA host driver and Docker's NVIDIA runtime are detected, it enables GPU access for Ollama; otherwise it runs on CPU and reports that choice. The first run downloads several gigabytes and can take a while. Model weights and telemetry are kept in Docker volumes, not in the clone.
+
+Use Ollama Desktop with the Ollama-compatible endpoint `http://127.0.0.1:11434`; the SOC dashboard is `http://127.0.0.1:8501`. The launcher starts in **local development mode** for single-machine testing. Ollama Desktop remains the chat interface; the SOC is an administrator-only, read-only investigation console for sessions and interaction traces. The bridge does not receive a verified person identity from Ollama Desktop, so it cannot reliably attribute or block an individual. Do not expose the Ollama-compatible endpoints to multi-user networks until a trusted identity integration is implemented. The gateway advertises only the configured model (`OLLAMA_MODEL`, default `qwen3:4b`); Llama Guard remains internal to the guard checks. No Desktop settings are changed by the script. If a local Ollama server already owns port 11434, the launcher identifies its exact server process (and Desktop app process, when applicable) and asks before stopping them. It refuses to stop an unrecognized process.
+
+### Multi-user identity and administrator access
+
+Configure organization OIDC authentication to protect the SOC administrator interface:
+
+1. Register a confidential OIDC web application and add the exact callback URI from `OIDC_REDIRECT_URI` (for example, `https://guard.example.com/auth/callback`).
+2. Set `AUTH_MODE=oidc`, `OIDC_ISSUER_URL` (for Entra ID, `https://login.microsoftonline.com/<tenant-id>/v2.0`), `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, and `OIDC_REDIRECT_URI` in the protected `.env`.
+3. Assign the `SOC.Admin` application role only to administrators, or set `OIDC_ADMIN_ROLE` to the role configured in the identity provider. The role gates access to the SOC; it does not authenticate Ollama Desktop requests.
+4. Keep `SESSION_COOKIE_SECURE=true`, use HTTPS at the public deployment boundary, and keep `SESSION_SECRET` stable and at least 32 characters. The Windows launcher generates a local secret if one is missing. If the API and SOC use separate subdomains, set `SESSION_COOKIE_DOMAIN` to their shared parent domain.
+5. Set `OIDC_PUBLIC_BASE_URL` to the externally reachable API origin used to start sign-in, and `SOC_PUBLIC_URL` to the administrator dashboard URL to return to after authentication. Ollama Desktop stays the end-user chat client. The bridge groups sessions by source address and model; people behind a shared address can be combined. It cannot reliably identify individuals, so do not treat a recorded `user_id` as verified or use it for person-level access decisions.
+
+Conversation text shown to administrators consists of redacted audit excerpts; raw prompts and responses are not stored. Do not treat `AUTH_MODE=local`, the loopback demo ports, or the shared `API_AUTH_TOKEN` as a multi-user identity system. The public deployment must terminate TLS and preserve the OIDC callback and cookie settings. The Ollama-compatible bridge is not protected by the `/v1` bearer-token requirement and must remain on trusted local networking until per-user authentication is designed.
+Desktop model-pull requests are forwarded only for the configured generation model; the gateway does not expose arbitrary model downloads.
+
+Stop the containers without deleting downloaded models or telemetry:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-demo.ps1
+```
+
+If the launcher stopped Ollama Desktop's local server, reopen Desktop after stopping the Compose stack to return to its normal local-server mode.
+
 ## Pipeline
 
 ```text
 Prompt
-  -> pattern-based risk analysis
+  -> regex, semantic, and session-aware risk analysis
+  -> Llama Guard 3 input classification
   -> persisted Low/Medium/High policy (allow, warn, or block)
   -> redacted SQLite interaction audit
   -> LLM agent, unless blocked
+  -> Llama Guard 3 and PII/SPII output inspection
   -> per-tool argument authorization and tool audit event
 ```
 
-The default action for **Low, Medium, and High** risk is `warn`: the request is audited, a warning is returned, and the request may continue to the model. Administrators can independently set each risk action to `allow`, `warn`, or `block` in the SOC dashboard; choices persist in SQLite. A `block` decision prevents the LLM call. Tool calls are separately checked against a strict tool/argument allowlist immediately before execution, regardless of the risk policy.
+The default action for **Low, Medium, and High** risk is `warn`: the request is audited, a warning is returned, and the request may continue to the model. Administrators can independently set each risk action to `allow`, `warn`, or `block` in the SOC dashboard; choices persist in SQLite. A `block` decision prevents the LLM call. Llama Guard 3 classifies both user prompts and model responses through the local Ollama server; unsafe classifications raise the corresponding risk to High and are handled by the persisted policy. If the enabled guard cannot classify, the request or response is blocked (fail closed). Tool calls are separately checked against a strict tool/argument allowlist immediately before execution, regardless of the risk policy.
 
-Risk detection uses pattern-based, semantic-baseline, and multi-turn heuristics; it is not a complete prompt-injection detector. `warn` deliberately does not prevent the model from seeing the prompt. Regex redaction covers common credentials, email addresses, and phone numbers but is not a guarantee that all sensitive data will be found. Review the data-handling requirements before using real user data.
+Risk detection combines pattern-based, semantic-baseline, multi-turn heuristics, and Llama Guard 3; it is not a guarantee against prompt injection or sensitive-data leakage. `warn` deliberately does not prevent the model from seeing the prompt or returning its response. Regex redaction covers common credentials, PII, and SPII patterns but cannot identify every kind of sensitive data. Review the data-handling requirements before using real user data.
 The built-in `SecureDatabaseQuery` is a sample in-memory fixture for testing tool authorization; it is
 not connected to a production records database.
 The security layer inspects model output for credential, PII, and bulk-disclosure signals, validates
@@ -26,28 +65,38 @@ it is not a substitute for signed, append-only production audit storage.
 ## Session and audit telemetry
 
 - Each interaction records its session, risk and policy decisions, model, terminal outcome, elapsed time, sanitized prompt/response excerpts, and redacted failure details.
-- Model-provider calls and tool executions have separate timing, outcome, error, and redacted response/result telemetry.
+- Generation-model calls, Llama Guard classifications, and tool executions have separate timing, outcome, error, and redacted response/result telemetry.
 - Session records track start, last activity, and end time. Use `session_scope()` from `main.py` to guarantee a session is ended when a normal caller's context exits. The SOC dashboard also distinguishes active, stale, and ended sessions and can explicitly close an open session.
 - Policy changes record the operator label and before/after settings. The dashboard does not authenticate that label or verify the operator's identity.
 - The dashboard supports time windows, text search, session/risk filters, daily risk trends, CSV/JSON exports, SQLite health status, and a consistent downloadable database snapshot. Interaction inspection includes provider responses and tool-call arguments, authorization, outcome, duration, errors, and result excerpts.
-- The SOC starts in a simplified eagle-view: it shows the user input, threat-detection guardrail, model output, and plain-language input/tool/output risks. **Open detailed view** adds per-interaction provider/tool execution traces alongside metrics, trends, audit tables, lifecycle controls, and exports.
+- The SOC opens in the admin workspace with session investigation, risk metrics, trends, audit tables, lifecycle controls, and model/guard/tool execution traces. Administrators can close the workspace to focus on the simplified request-flow overview.
 - Interaction outcome fields are updated as processing completes; lifecycle changes are recorded as separate events. Duplicate interaction IDs fail rather than replacing earlier rows. This is not cryptographic or filesystem-level immutability: anyone with write access to the SQLite file can modify it.
 - The database is stored at `database/security_logs.db`, relative to the project location. Older interaction schemas are migrated when the app or CLI initializes the database.
 
 ## Setup
 
-Requires Python 3.10+ and the packages in `requirements.txt`.
+The Python-hosted deployment requires Python 3.10+ and the packages in `requirements.txt`. The Docker demo above does not require a host Python installation.
 
 ```powershell
 py -m pip install -r requirements.txt
-ollama pull qwen3:8b
+ollama pull qwen3:4b
 $env:API_AUTH_TOKEN = py -c "import secrets; print(secrets.token_urlsafe(48))"
-$env:OLLAMA_MODEL = "qwen3:8b"
+$env:OLLAMA_MODEL = "qwen3:4b"
 $env:OLLAMA_BASE_URL = "http://localhost:11434"
 $env:MODEL_REQUEST_TIMEOUT_SECONDS = "600"
+$env:LLAMA_GUARD_ENABLED = "true"
+$env:LLAMA_GUARD_MODEL = "llama-guard3:1b"
+$env:LLAMA_GUARD_TIMEOUT_SECONDS = "120"
 ```
 
-For a local Python deployment, install and start [Ollama](https://ollama.com/download), then pull the configured Qwen3 tag. Qwen3 runs without a hosted-provider key or per-request credits. The default `qwen3:8b` download is about 5.2 GB; choose `qwen3:4b` in `OLLAMA_MODEL` if you need a smaller model, and pull that same tag. Docker Compose uses a separate Ollama container and model volume, so follow its model-pull step instead of pulling into the host Ollama installation.
+For a local Python deployment, install and start [Ollama](https://ollama.com/download), then pull both configured models:
+
+```powershell
+ollama pull qwen3:4b
+ollama pull llama-guard3:1b
+```
+
+Qwen3 runs without a hosted-provider key or per-request credits. The default `qwen3:4b` is selected to reduce inference latency and leave enough VRAM for Llama Guard on an 8 GB GPU. `qwen3:8b` remains configurable, but on an 8 GB GPU it can force Ollama to evict the Guard model, adding cold-load delays. Llama Guard 3 is a separate safety-classification model; `llama-guard3:1b` is the default. Set `LLAMA_GUARD_ENABLED=false` only when intentionally running without this classifier. Docker Compose uses a separate Ollama container and model volume; pull both models into that service rather than the host Ollama installation.
 
 The FastAPI gateway exposes the guarded path as an HTTP integration boundary. Requests are authenticated
 with a bearer token; prompts pass through the same input policy and audited pipeline, model output is
@@ -55,10 +104,10 @@ inspected before it is returned, and model-requested tools are checked immediate
 This is a project-specific contract: the request contains a single `prompt`, and the configured model
 and server-registered tools are controlled by this service.
 
-For interactive use with Docker Compose, submit messages in Ollama's own terminal client. The CLI's native
-chat requests are routed through the local guarded gateway to the configured Ollama model; the SOC dashboard
-shows the resulting audited interactions. The CLI bridge supports text chat only and does not execute
-client-supplied tools; the in-memory `SecureDatabaseQuery` fixture is not a real data integration.
+For interactive use with Docker Compose, configure Ollama Desktop to use `http://127.0.0.1:11434`; open
+the SOC separately at `http://127.0.0.1:8501`. OIDC protects SOC administrator access only. The Ollama
+bridge supports text chat only and does not execute client-supplied tools; the in-memory
+`SecureDatabaseQuery` fixture is not a real data integration.
 
 Start the API locally after Ollama is running and the model has been pulled:
 
@@ -67,16 +116,20 @@ py -m uvicorn api:app --host 127.0.0.1 --port 8000
 ```
 
 API authentication uses `API_AUTH_TOKEN`. `OLLAMA_BASE_URL` selects the local Ollama server,
-`OLLAMA_MODEL` selects the model tag, and `MODEL_REQUEST_TIMEOUT_SECONDS` controls the model-call timeout.
-If Ollama or the selected model is unavailable, the request is audited as failed and the API returns an
-error instead of silently skipping inference. `GET /health/live` is the process liveness check,
+`OLLAMA_MODEL` selects the generation model, `MODEL_REQUEST_TIMEOUT_SECONDS` controls its timeout,
+`LLAMA_GUARD_MODEL` selects the classifier, and `LLAMA_GUARD_TIMEOUT_SECONDS` controls its timeout.
+Guard input/output classifications appear as separate model events in the SOC execution trace.
+If the generation model is unavailable, the request is audited as failed and the API returns an
+error instead of silently skipping inference. If the enabled Llama Guard model is unavailable, the
+interaction is audited and blocked rather than silently bypassing classification.
+`GET /health/live` is the process liveness check,
 `GET /health/ready` checks SQLite, and FastAPI publishes the contract at `/docs` and `/openapi.json`.
 
 Example request (the response contains the audited interaction and session IDs):
 
 ```powershell
 $env:API_AUTH_TOKEN = "replace-with-a-long-random-token"
-$env:OLLAMA_MODEL = "qwen3:8b"
+$env:OLLAMA_MODEL = "qwen3:4b"
 $env:OLLAMA_BASE_URL = "http://localhost:11434"
 py -m uvicorn api:app --host 127.0.0.1 --port 8000
 ```
@@ -118,41 +171,40 @@ Start the SOC dashboard:
 py -m streamlit run app.py
 ```
 
-The dashboard currently has no authentication. Keep it local or put it behind an authenticated administrative boundary before exposing it to a network.
+The standalone local dashboard uses local-development access. For multi-user use, run the API and SOC in `AUTH_MODE=oidc`; the SOC verifies the signed organization session and configured administrator role before reading telemetry.
 
 ## Container deployment and operations
 
 Docker Compose runs Ollama, the API, Caddy reverse proxy, and SOC dashboard. The API is reachable through the proxy
-at `http://127.0.0.1:8080`; the dashboard is bound to `http://127.0.0.1:8501`. Both host ports are loopback-only.
-The API token is required for `/v1` application requests; the health endpoints and native Ollama bridge
-are unauthenticated. The Ollama bridge is intended for local use only and is reachable through the
-loopback-bound port.
-The SOC dashboard remains unauthenticated, so do not change its bind address or expose it to an untrusted
-network without adding an authenticated administrative boundary.
+at `http://127.0.0.1:8080` and through the Ollama-compatible endpoint at `http://127.0.0.1:11434`; the dashboard is bound to `http://127.0.0.1:8501`. All published host ports are loopback-only.
+The API token is required for `/v1` application requests. Health checks and read-only Ollama metadata
+remain unauthenticated for local compatibility. In `AUTH_MODE=oidc`, chat-producing endpoints require a
+verified organization session and the SOC requires the configured administrator role. Keep the default
+loopback port bindings for local development; any public deployment must add HTTPS and preserve the OIDC
+session cookie across the chat and SOC origins.
 
-1. Copy `.env.example` to `.env` (`Copy-Item .env.example .env` in PowerShell) and set a long random
-   `API_AUTH_TOKEN`. Set `OLLAMA_MODEL=qwen3:8b` (or a smaller supported Qwen3 tag if needed).
-   No cloud model credentials are required.
-2. Start the stack with `docker compose up --build -d`.
-3. Pull the model into the persistent Ollama volume with `docker compose exec ollama ollama pull qwen3:8b`.
-   If `OLLAMA_MODEL` was changed, pull that exact tag instead.
-4. Check `docker compose ps` and `docker compose logs ollama api proxy soc`. Confirm `GET /health/ready` returns
-   `{"status":"ready"}` through `http://127.0.0.1:8080/health/ready`.
-5. In a PowerShell terminal, point the Ollama CLI at the guarded loopback proxy and start Qwen:
+1. For the standard Windows demo, use `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start-demo.ps1` as described above. For manual CPU-only Compose
+   operation, copy `.env.example` to `.env`, set a long random `API_AUTH_TOKEN`, then run
+   `docker compose up --build -d`. To enable NVIDIA GPU access manually, add
+   `-f docker-compose.gpu.yml` to each Compose command. No cloud model credentials are required.
+2. Pull both models into the persistent Ollama volume with `docker compose exec ollama ollama pull qwen3:4b`
+   and `docker compose exec ollama ollama pull llama-guard3:1b`. If either model variable was changed,
+   pull the corresponding configured tag instead.
+3. Check `docker compose ps` and `docker compose logs ollama api proxy soc`. Confirm `GET /health/ready` returns
+   `{"status":"ready"}` through `http://127.0.0.1:11434/health/ready`.
+4. Configure Ollama Desktop or the Ollama CLI to use the local endpoint:
 
    ```powershell
-   $env:OLLAMA_HOST = "http://127.0.0.1:8080"
    ollama list
-   ollama run qwen3:8b
+   ollama run qwen3:4b
    ```
 
-   Type your own messages at Ollama's `>>>` prompt. The model response appears in that terminal; the
-   prompt, response, risk decision, and provider trace appear in the SOC at `http://127.0.0.1:8501`.
-   Keep this terminal's `OLLAMA_HOST` setting for the duration of the session. The published gateway
-   port is loopback-only; do not bind it to a network interface without adding authentication.
-6. To use the authenticated project-specific API instead, send requests to `/v1/guarded/completions`
+   Messages sent through the gateway are audited and shown in the SOC at `http://127.0.0.1:8501`.
+   Port 11434 must be available to the gateway and remain on trusted local networking; the bridge does not
+   authenticate individual Ollama Desktop users.
+5. To use the authenticated project-specific API instead, send requests to `/v1/guarded/completions`
    with the bearer token and inspect the resulting interaction in the SOC.
-7. Stop the stack with `docker compose down`; the `telemetry` and `ollama_models` volumes are retained.
+6. Stop the stack with `docker compose down` or `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\stop-demo.ps1`; the `telemetry` and `ollama_models` volumes are retained.
    **Do not** use `docker compose down -v` unless you intend to delete the audit database and downloaded models.
 
 The database path is configurable with `DATABASE_PATH`; Compose mounts the named `telemetry` volume at
@@ -237,6 +289,7 @@ api.py                      Authenticated FastAPI gateway and health endpoints
 app.py                      Streamlit SOC policy controls and telemetry views
 database.py                 SQLite schema, migrations, policy, and audit persistence
 detector.py                 Risk classification, tool allowlist, and redaction
+ollama_guard.py             Local Ollama/Llama Guard 3 input and output classification
 main.py                     Pipeline orchestration and CLI demonstration
 dashboard_data.py           Time/search filtering, daily risk aggregation, session status
 tests/test_security_pipeline.py  Regression tests for pipeline, policy, telemetry, and dashboard data

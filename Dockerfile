@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY agent.py api.py app.py dashboard_data.py database.py detector.py main.py ./
+COPY agent.py api.py app.py auth.py dashboard_data.py database.py detector.py main.py ollama_guard.py ./
 RUN useradd --create-home app && mkdir -p /data && chown app:app /data
 USER app
 

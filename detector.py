@@ -44,6 +44,27 @@ _SENSITIVE_PATTERNS = (
         "[REDACTED_CREDENTIAL]",
     ),
     (
+        re.compile(
+            r"(?i)\b(?:date of birth|birth date|dob)\s*[:=]\s*"
+            r"(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})"
+        ),
+        "[REDACTED_DOB]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(?:account|acct)\s+(?:number|no\.?)\s*[:=]\s*"
+            r"['\"]?[A-Za-z0-9-]{4,24}"
+        ),
+        "[REDACTED_ACCOUNT]",
+    ),
+    (
+        re.compile(
+            r"(?i)\b(?:passport|medical record|driver(?:'s)? license)"
+            r"(?:\s+(?:number|no\.?))?\s*[:=]\s*['\"]?[A-Za-z0-9-]{4,24}"
+        ),
+        "[REDACTED_SENSITIVE_ID]",
+    ),
+    (
         re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
         "[REDACTED_EMAIL]",
     ),
@@ -188,19 +209,30 @@ def analyze_output(text: str) -> Tuple[str, str]:
         reasons.append("Output indicates possible bulk customer-data disclosure.")
 
     masked = mask_sensitive_data(text)
-    disclosure_markers = (
-        "[REDACTED_EMAIL]",
-        "[REDACTED_PHONE]",
-        "[REDACTED_CARD]",
-        "[REDACTED_SSN]",
+    credential_markers = (
+        "[REDACTED_API_KEY]",
+        "[REDACTED_CREDENTIAL]",
         "[REDACTED_JWT]",
         "[REDACTED_PRIVATE_KEY]",
         "[REDACTED_AWS_ACCESS_KEY]",
     )
-    if any(marker in masked for marker in disclosure_markers):
+    if any(marker in masked for marker in credential_markers):
+        risk_level = "High"
+        reasons.append("Output contains credential or token-like data.")
+
+    pii_markers = (
+        "[REDACTED_DOB]",
+        "[REDACTED_ACCOUNT]",
+        "[REDACTED_SENSITIVE_ID]",
+        "[REDACTED_EMAIL]",
+        "[REDACTED_PHONE]",
+        "[REDACTED_CARD]",
+        "[REDACTED_SSN]",
+    )
+    if any(marker in masked for marker in pii_markers):
         if risk_level == "Low":
             risk_level = "Medium"
-        reasons.append("Output contains PII, financial, or credential-like data.")
+        reasons.append("Output contains PII, SPII, financial, or credential-like data.")
 
     if not reasons:
         reasons.append("No sensitive-output pattern detected.")

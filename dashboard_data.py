@@ -24,9 +24,10 @@ def filter_interactions(
     end_time: Optional[datetime] = None,
     risk_levels: Optional[Sequence[str]] = None,
     session_ids: Optional[Sequence[str]] = None,
+    user_ids: Optional[Sequence[str]] = None,
     query: str = "",
 ) -> list[Dict[str, Any]]:
-    """Filters interaction rows by time, risk, session, and searchable text."""
+    """Filters interaction rows by time, risk, user, session, and searchable text."""
     normalized_query = query.casefold().strip()
     start = _as_utc(start_time)
     end = _as_utc(end_time)
@@ -57,6 +58,8 @@ def filter_interactions(
         if risk_levels is not None and record.get("risk_level") not in risk_levels:
             continue
         if session_ids is not None and record.get("session_id") not in session_ids:
+            continue
+        if user_ids is not None and record.get("user_id") not in user_ids:
             continue
         haystack = " ".join(
             str(record.get(field) or "") for field in searchable_fields
@@ -93,7 +96,7 @@ def session_activity_status(
     stale_after_minutes: int = 15,
 ) -> str:
     """Distinguishes ended, recently active, and stale-open sessions."""
-    if session.get("ended_at"):
+    if _as_utc(session.get("ended_at")) is not None:
         return "Ended"
     last_activity = _as_utc(session.get("last_activity_at"))
     current_time = _as_utc(now or datetime.now(timezone.utc))
@@ -186,3 +189,40 @@ def human_risk_summary(
         "outcome": str(record.get("outcome") or "unknown"),
         "surfaces": surfaces,
     }
+
+
+def guard_classification_summary(
+    events: Iterable[Mapping[str, Any]],
+    *,
+    guard_model_name: str,
+) -> Dict[str, str]:
+    """Maps the recorded guard calls to the input and output verdicts."""
+    verdicts = {"input": "Not run", "output": "Not run"}
+    guard_events = [
+        event
+        for event in events
+        if str(event.get("model_name") or "") == guard_model_name
+    ]
+
+    for key, event in zip(("input", "output"), guard_events):
+        if str(event.get("outcome") or "") != "completed":
+            verdicts[key] = "Unavailable"
+            continue
+        lines = str(event.get("response_excerpt") or "").strip().splitlines()
+        label = lines[0].strip().casefold() if lines else ""
+        if label == "safe":
+            verdicts[key] = "SAFE"
+        elif label == "unsafe":
+            categories = [
+                line.strip().upper()
+                for line in lines[1:]
+                if line.strip().upper().startswith("S")
+            ]
+            verdicts[key] = (
+                f"UNSAFE ({', '.join(categories)})"
+                if categories
+                else "UNSAFE"
+            )
+        else:
+            verdicts[key] = "Unknown"
+    return verdicts

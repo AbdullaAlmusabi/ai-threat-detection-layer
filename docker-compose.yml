@@ -2,6 +2,10 @@ services:
   ollama:
     image: ollama/ollama:latest
     restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:--1}
+      OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-2}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
     volumes:
       - ollama_models:/root/.ollama
     healthcheck:
@@ -22,10 +26,24 @@ services:
         condition: service_healthy
     environment:
       API_AUTH_TOKEN: ${API_AUTH_TOKEN:?Set API_AUTH_TOKEN in .env}
+      AUTH_MODE: ${AUTH_MODE:-local}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+      SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-guardrail_session}
+      SESSION_COOKIE_DOMAIN: ${SESSION_COOKIE_DOMAIN:-}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      OIDC_ADMIN_ROLE: ${OIDC_ADMIN_ROLE:-SOC.Admin}
+      SOC_PUBLIC_URL: ${SOC_PUBLIC_URL:-http://127.0.0.1:8501}
       DATABASE_PATH: /data/security_logs.db
       OLLAMA_BASE_URL: http://ollama:11434
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b}
       MODEL_REQUEST_TIMEOUT_SECONDS: ${MODEL_REQUEST_TIMEOUT_SECONDS:-600}
+      LLAMA_GUARD_ENABLED: ${LLAMA_GUARD_ENABLED:-true}
+      LLAMA_GUARD_MODEL: ${LLAMA_GUARD_MODEL:-llama-guard3:1b}
+      LLAMA_GUARD_TIMEOUT_SECONDS: ${LLAMA_GUARD_TIMEOUT_SECONDS:-120}
     volumes:
       - telemetry:/data
     healthcheck:
@@ -47,6 +65,7 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:8080:80"
+      - "127.0.0.1:11434:80"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
 
@@ -65,6 +84,10 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_PATH: /data/security_logs.db
+      AUTH_MODE: ${AUTH_MODE:-local}
+      API_INTERNAL_URL: http://api:8000
+      OIDC_PUBLIC_BASE_URL: ${OIDC_PUBLIC_BASE_URL:-http://127.0.0.1:11434}
+      SESSION_COOKIE_NAME: ${SESSION_COOKIE_NAME:-guardrail_session}
     volumes:
       - telemetry:/data
     ports:

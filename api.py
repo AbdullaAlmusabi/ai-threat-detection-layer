@@ -2,7 +2,9 @@
 
 import hmac
 import json
+import logging
 import os
+import secrets
 import sqlite3
 import time
 import uuid
@@ -17,9 +19,27 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.sessions import SessionMiddleware
 
-from database import check_database_integrity, end_session, init_db
+from auth import (
+    configure_authentication,
+    router as auth_router,
+)
+from database import (
+    check_database_integrity,
+    end_session,
+    init_db,
+)
 from main import MODEL_NAME, run_observational_pipeline
+from ollama_guard import guard_enabled, guard_model_name
+
+
+logger = logging.getLogger(__name__)
+_session_secret = (
+    os.environ.get("SESSION_SECRET")
+    or os.environ.get("API_AUTH_TOKEN")
+    or secrets.token_urlsafe(48)
+)
 
 
 class CompletionRequest(BaseModel):
@@ -64,8 +84,18 @@ class OllamaGenerateRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+class OllamaPullRequest(BaseModel):
+    """Ollama-compatible pull request restricted to the configured model."""
+
+    model: str
+    stream: bool = True
+
+    model_config = ConfigDict(extra="forbid")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    configure_authentication()
     init_db()
     yield
 
@@ -74,11 +104,24 @@ app = FastAPI(
     title="AI Threat Detection Gateway",
     version="1.0.0",
     description=(
-        "Provides authenticated guarded completions and an unauthenticated local Ollama "
-        "CLI bridge that inspects prompts and model output before returning responses."
+        "Provides guarded completions and an Ollama-compatible guarded chat bridge."
     ),
     lifespan=lifespan,
 )
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=_session_secret,
+    session_cookie=os.environ.get("SESSION_COOKIE_NAME", "guardrail_session"),
+    max_age=int(os.environ.get("SESSION_MAX_AGE_SECONDS", str(8 * 60 * 60))),
+    same_site="lax",
+    https_only=os.environ.get(
+        "SESSION_COOKIE_SECURE",
+        "true" if os.environ.get("AUTH_MODE", "local").casefold() == "oidc" else "false",
+    ).casefold()
+    == "true",
+    domain=os.environ.get("SESSION_COOKIE_DOMAIN") or None,
+)
+app.include_router(auth_router)
 bearer_auth = HTTPBearer(auto_error=False)
 _ollama_sessions: dict[str, tuple[float, str]] = {}
 _ollama_sessions_lock = Lock()
@@ -151,7 +194,9 @@ def ollama_head() -> Response:
     tags=["guarded completions"],
     dependencies=[Depends(require_api_token)],
 )
-def create_guarded_completion(request: CompletionRequest) -> CompletionResponse:
+def create_guarded_completion(
+    request: CompletionRequest,
+) -> CompletionResponse:
     """Run the prompt through pre-model, tool-execution, and output guardrails."""
     if not request.prompt.strip():
         raise HTTPException(
@@ -237,8 +282,12 @@ def _proxy_ollama_metadata(path: str, payload: Optional[dict[str, Any]] = None) 
         ) from error
 
 
-def _proxy_ollama_load_request(payload: dict[str, Any], stream: bool) -> Response:
-    """Forward Ollama's prompt-free model-load request without invoking chat."""
+def _proxy_ollama_request(
+    path: str,
+    payload: dict[str, Any],
+    stream: bool,
+) -> Response:
+    """Forward a constrained Ollama request and preserve its response format."""
     base_url = (
         os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
         .strip()
@@ -251,7 +300,7 @@ def _proxy_ollama_load_request(payload: dict[str, Any], stream: bool) -> Respons
         )
 
     upstream_request = UrlRequest(
-        f"{base_url}/api/generate",
+        f"{base_url}{path}",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",
@@ -318,7 +367,25 @@ def _ollama_response_text(pipeline_result: str) -> str:
 @app.get("/api/tags", include_in_schema=False)
 def ollama_tags() -> Any:
     """Expose the configured model list for Ollama CLI compatibility."""
-    return _proxy_ollama_metadata("/api/tags")
+    payload = _proxy_ollama_metadata("/api/tags")
+    if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The configured Ollama service returned an invalid model list.",
+        )
+
+    configured_model = (
+        os.environ.get("OLLAMA_MODEL", MODEL_NAME).strip() or MODEL_NAME
+    )
+    return {
+        **payload,
+        "models": [
+            model
+            for model in payload["models"]
+            if isinstance(model, dict)
+            and configured_model in (model.get("name"), model.get("model"))
+        ],
+    }
 
 
 @app.get("/api/version", include_in_schema=False)
@@ -348,12 +415,22 @@ def ollama_generate(
     configured_model = (
         os.environ.get("OLLAMA_MODEL", MODEL_NAME).strip() or MODEL_NAME
     )
-    if generate_request.model != configured_model:
+    is_guard_preload = (
+        not generate_request.prompt.strip()
+        and guard_enabled()
+        and generate_request.model == guard_model_name()
+    )
+    if generate_request.model != configured_model and not is_guard_preload:
+        logger.warning(
+            "Rejected Ollama generate request for model %r; configured model is %r",
+            generate_request.model[:128],
+            configured_model[:128],
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 "This guarded endpoint serves only the configured model "
-                f"'{configured_model}'."
+                f"'{configured_model}'. Refresh the model list and select it."
             ),
         )
     if generate_request.images:
@@ -385,7 +462,9 @@ def ollama_generate(
             field_value = getattr(generate_request, field_name, None)
             if field_value is not None:
                 load_payload[field_name] = field_value
-        return _proxy_ollama_load_request(load_payload, generate_request.stream)
+        return _proxy_ollama_request(
+            "/api/generate", load_payload, generate_request.stream
+        )
 
     if len(generate_request.prompt) > 20_000:
         raise HTTPException(
@@ -399,7 +478,9 @@ def ollama_generate(
         )
 
     interaction_id = str(uuid.uuid4())
-    session_id = _ollama_session_id(request, generate_request.model, False)
+    session_id = _ollama_session_id(
+        request, generate_request.model, False
+    )
     pipeline_result = run_observational_pipeline(
         user_prompt=generate_request.prompt,
         session_id=session_id,
@@ -426,6 +507,33 @@ def ollama_generate(
     return JSONResponse(content=response_payload, headers=headers)
 
 
+@app.post("/api/pull", include_in_schema=False)
+def ollama_pull(pull_request: OllamaPullRequest) -> Response:
+    """Allow Ollama clients to pull only the configured generation model."""
+    configured_model = (
+        os.environ.get("OLLAMA_MODEL", MODEL_NAME).strip() or MODEL_NAME
+    )
+    if pull_request.model != configured_model:
+        logger.warning(
+            "Rejected Ollama pull request for model %r; configured model is %r",
+            pull_request.model[:128],
+            configured_model[:128],
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "This guarded endpoint serves only the configured model "
+                f"'{configured_model}'."
+            ),
+        )
+
+    payload = {
+        "model": pull_request.model,
+        "stream": pull_request.stream,
+    }
+    return _proxy_ollama_request("/api/pull", payload, pull_request.stream)
+
+
 @app.post("/api/chat", include_in_schema=False)
 def ollama_chat(
     chat_request: OllamaChatRequest,
@@ -436,11 +544,16 @@ def ollama_chat(
         os.environ.get("OLLAMA_MODEL", MODEL_NAME).strip() or MODEL_NAME
     )
     if chat_request.model != configured_model:
+        logger.warning(
+            "Rejected Ollama chat request for model %r; configured model is %r",
+            chat_request.model[:128],
+            configured_model[:128],
+        )
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
                 "This guarded endpoint serves only the configured model "
-                f"'{configured_model}'."
+                f"'{configured_model}'. Refresh the model list and select it."
             ),
         )
     if not chat_request.messages:
@@ -509,7 +622,9 @@ def ollama_chat(
         for message in chat_request.messages[:current_index]
     )
     session_id = _ollama_session_id(
-        request, chat_request.model, has_conversation_history
+        request,
+        chat_request.model,
+        has_conversation_history,
     )
     pipeline_result = run_observational_pipeline(
         user_prompt=prompt,

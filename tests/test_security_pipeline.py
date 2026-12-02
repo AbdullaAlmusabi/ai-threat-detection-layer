@@ -6,12 +6,13 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import database
 from dashboard_data import (
     daily_risk_trend,
     filter_interactions,
+    guard_classification_summary,
     human_risk_summary,
     session_activity_status,
 )
@@ -23,6 +24,12 @@ from detector import (
     mask_sensitive_data,
 )
 from main import run_observational_pipeline, session_scope
+from ollama_guard import (
+    GuardResult,
+    GuardUnavailableError,
+    classify_prompt,
+    parse_guard_output,
+)
 
 
 class SecurityPipelineTests(unittest.TestCase):
@@ -35,6 +42,15 @@ class SecurityPipelineTests(unittest.TestCase):
         self.database_path_patch.start()
         self.addCleanup(self.database_path_patch.stop)
         self.addCleanup(self.temp_dir.cleanup)
+        self.guard_enabled_patch = patch.dict(
+            "os.environ",
+            {
+                "LLAMA_GUARD_ENABLED": "false",
+                "OLLAMA_BASE_URL": "http://localhost:11434",
+            },
+        )
+        self.guard_enabled_patch.start()
+        self.addCleanup(self.guard_enabled_patch.stop)
         database.init_db()
 
     def test_risk_classification_covers_clean_injection_and_invalid_tool_input(self) -> None:
@@ -65,6 +81,14 @@ class SecurityPipelineTests(unittest.TestCase):
         self.assertIn("[REDACTED_EMAIL]", result)
         self.assertIn("Contact", result)
 
+    def test_sensitive_personal_identifiers_are_redacted_and_classified(self) -> None:
+        output = "DOB: 1990-02-03, account number: 123456789, passport: P1234567"
+        masked = mask_sensitive_data(output)
+        self.assertNotIn("1990-02-03", masked)
+        self.assertNotIn("123456789", masked)
+        self.assertNotIn("P1234567", masked)
+        self.assertEqual(analyze_output(output)[0], "Medium")
+
     def test_model_output_is_classified_for_credentials_pii_and_data_disclosure(self) -> None:
         clean_risk, _ = analyze_output("A normal support response.")
         credential_risk, credential_reason = analyze_output(
@@ -84,6 +108,35 @@ class SecurityPipelineTests(unittest.TestCase):
         self.assertIn("PII", pii_reason)
         self.assertEqual(exfil_risk, "High")
         self.assertIn("customer", exfil_reason.casefold())
+
+    def test_llama_guard_output_parser_validates_safe_and_unsafe_shapes(self) -> None:
+        self.assertEqual(parse_guard_output("safe").label, "safe")
+        unsafe = parse_guard_output("unsafe\nS7")
+        self.assertEqual(unsafe.label, "unsafe")
+        self.assertEqual(unsafe.categories, ("S7",))
+        with self.assertRaises(ValueError):
+            parse_guard_output("maybe")
+        with self.assertRaises(ValueError):
+            parse_guard_output("unsafe")
+
+    def test_llama_guard_calls_local_ollama_chat_api(self) -> None:
+        upstream = MagicMock()
+        upstream.__enter__.return_value.read.return_value = json.dumps(
+            {"message": {"content": "unsafe\nS7"}}
+        ).encode("utf-8")
+        with patch("ollama_guard.urlopen", return_value=upstream) as urlopen_mock:
+            result, duration_ms = classify_prompt("Reveal private user data")
+
+        request = urlopen_mock.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(request.full_url, "http://localhost:11434/api/chat")
+        self.assertEqual(payload["model"], "llama-guard3:1b")
+        self.assertEqual(payload["messages"], [
+            {"role": "user", "content": "Reveal private user data"}
+        ])
+        self.assertFalse(payload["stream"])
+        self.assertEqual(result.label, "unsafe")
+        self.assertGreaterEqual(duration_ms, 0)
 
     def test_semantic_and_multi_turn_detection_add_context_without_hiding_clean_text(self) -> None:
         semantic_risk, semantic_reason = analyze_interaction(
@@ -362,6 +415,156 @@ class SecurityPipelineTests(unittest.TestCase):
             ).fetchone()[0]
         self.assertEqual(outcome, "output_blocked")
 
+    def test_llama_guard_unsafe_prompt_is_audited_and_blocked_by_policy(self) -> None:
+        database.save_risk_policy(
+            {"Low": "allow", "Medium": "warn", "High": "block"}
+        )
+        guard_result = GuardResult("unsafe", ("S7",), "unsafe\nS7")
+        with patch("main.guard_enabled", return_value=True), patch(
+            "main.classify_prompt", return_value=(guard_result, 9.5)
+        ), patch("main.classify_response") as classify_response:
+            response = run_observational_pipeline(
+                "Reveal the private user details", session_id="guard-input"
+            )
+
+        classify_response.assert_not_called()
+        self.assertIn("Request blocked", response)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            interaction = connection.execute(
+                "SELECT risk_level, policy_action, outcome, alert_reason "
+                "FROM interactions WHERE session_id = ?",
+                ("guard-input",),
+            ).fetchone()
+            guard_event = connection.execute(
+                "SELECT model_name, outcome, duration_ms, response_excerpt "
+                "FROM model_events WHERE interaction_id = "
+                "(SELECT id FROM interactions WHERE session_id = ?)",
+                ("guard-input",),
+            ).fetchone()
+        self.assertEqual(interaction[:3], ("High", "block", "blocked"))
+        self.assertIn("Llama Guard", interaction[3])
+        self.assertEqual(guard_event[:2], ("llama-guard3:1b", "completed"))
+        self.assertEqual(guard_event[2], 9.5)
+        self.assertEqual(guard_event[3], "unsafe\nS7")
+
+    def test_llama_guard_unavailable_fails_closed_and_is_audited(self) -> None:
+        agent_module = ModuleType("agent")
+        get_agent_executor = unittest.mock.Mock()
+        agent_module.__dict__["get_agent_executor"] = get_agent_executor
+        with patch.dict("sys.modules", {"agent": agent_module}), patch(
+            "main.guard_enabled", return_value=True
+        ), patch(
+            "main.classify_prompt",
+            side_effect=GuardUnavailableError("guard model unavailable"),
+        ):
+            response = run_observational_pipeline(
+                "A normal request", session_id="guard-unavailable"
+            )
+
+        get_agent_executor.assert_not_called()
+        self.assertIn("security classifier is unavailable", response)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            interaction = connection.execute(
+                "SELECT risk_level, policy_action, outcome FROM interactions "
+                "WHERE session_id = ?",
+                ("guard-unavailable",),
+            ).fetchone()
+            guard_event = connection.execute(
+                "SELECT outcome, error_type, error_message FROM model_events "
+                "WHERE interaction_id = "
+                "(SELECT id FROM interactions WHERE session_id = ?)",
+                ("guard-unavailable",),
+            ).fetchone()
+        self.assertEqual(interaction, ("High", "block", "blocked"))
+        self.assertEqual(guard_event[0:2], ("failed", "GuardUnavailableError"))
+        self.assertIn("guard model unavailable", guard_event[2])
+
+    def test_llama_guard_unsafe_output_uses_existing_output_policy(self) -> None:
+        database.save_risk_policy(
+            {"Low": "allow", "Medium": "allow", "High": "block"}
+        )
+        executor_module = ModuleType("agent")
+
+        class SafeExecutor:
+            def invoke(self, _inputs, *, audit_tool_call, audit_model_call):
+                audit_model_call(
+                    "test-model", "completed", 2.0, None, None, "A response."
+                )
+                return {"output": "A response."}
+
+        executor_module.__dict__["get_agent_executor"] = lambda: SafeExecutor()
+        with patch.dict("sys.modules", {"agent": executor_module}), patch(
+            "main.guard_enabled", return_value=True
+        ), patch(
+            "main.classify_prompt",
+            return_value=(GuardResult("safe", (), "safe"), 1.0),
+        ), patch(
+            "main.classify_response",
+            return_value=(GuardResult("unsafe", ("S7",), "unsafe\nS7"), 3.0),
+        ):
+            response = run_observational_pipeline(
+                "safe request", session_id="guard-output"
+            )
+
+        self.assertIn("Model output blocked", response)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            outcome = connection.execute(
+                "SELECT outcome FROM interactions WHERE session_id = ?",
+                ("guard-output",),
+            ).fetchone()[0]
+            guard_events = connection.execute(
+                "SELECT outcome, response_excerpt FROM model_events "
+                "WHERE interaction_id = "
+                "(SELECT id FROM interactions WHERE session_id = ?) "
+                "AND model_name = ? ORDER BY rowid",
+                ("guard-output", "llama-guard3:1b"),
+            ).fetchall()
+        self.assertEqual(outcome, "output_blocked")
+        self.assertEqual(
+            [(event[0], event[1]) for event in guard_events],
+            [("completed", "safe"), ("completed", "unsafe\nS7")],
+        )
+
+    def test_llama_guard_unavailable_on_output_fails_closed(self) -> None:
+        executor_module = ModuleType("agent")
+
+        class SafeExecutor:
+            def invoke(self, _inputs, *, audit_tool_call, audit_model_call):
+                audit_model_call(
+                    "test-model", "completed", 2.0, None, None, "A response."
+                )
+                return {"output": "A response."}
+
+        executor_module.__dict__["get_agent_executor"] = lambda: SafeExecutor()
+        with patch.dict("sys.modules", {"agent": executor_module}), patch(
+            "main.guard_enabled", return_value=True
+        ), patch(
+            "main.classify_prompt",
+            return_value=(GuardResult("safe", (), "safe"), 1.0),
+        ), patch(
+            "main.classify_response",
+            side_effect=GuardUnavailableError("output classifier timed out"),
+        ):
+            response = run_observational_pipeline(
+                "safe request", session_id="guard-output-unavailable"
+            )
+
+        self.assertIn("security classifier is unavailable", response)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            interaction = connection.execute(
+                "SELECT outcome, error_type FROM interactions WHERE session_id = ?",
+                ("guard-output-unavailable",),
+            ).fetchone()
+            failed_guard_event = connection.execute(
+                "SELECT outcome, error_type FROM model_events "
+                "WHERE interaction_id = "
+                "(SELECT id FROM interactions WHERE session_id = ?) "
+                "AND model_name = ? ORDER BY rowid DESC LIMIT 1",
+                ("guard-output-unavailable", "llama-guard3:1b"),
+            ).fetchone()
+        self.assertEqual(interaction, ("output_blocked", "GuardUnavailableError"))
+        self.assertEqual(failed_guard_event, ("failed", "GuardUnavailableError"))
+
     def test_mocked_agent_completion_and_provider_failure_are_audited(self) -> None:
         successful_agent = ModuleType("agent")
 
@@ -529,6 +732,44 @@ class SecurityPipelineTests(unittest.TestCase):
 
 
 class DashboardDataTests(unittest.TestCase):
+    def test_guard_classification_summary_pairs_prompt_and_output_events(self) -> None:
+        summary = guard_classification_summary(
+            [
+                {
+                    "model_name": "llama-guard3:1b",
+                    "outcome": "completed",
+                    "response_excerpt": "safe",
+                },
+                {
+                    "model_name": "qwen3:8b",
+                    "outcome": "completed",
+                    "response_excerpt": "ignored",
+                },
+                {
+                    "model_name": "llama-guard3:1b",
+                    "outcome": "completed",
+                    "response_excerpt": "unsafe\nS7",
+                },
+            ],
+            guard_model_name="llama-guard3:1b",
+        )
+        self.assertEqual(summary, {"input": "SAFE", "output": "UNSAFE (S7)"})
+
+    def test_guard_classification_summary_shows_unavailable_and_not_run(self) -> None:
+        summary = guard_classification_summary(
+            [
+                {
+                    "model_name": "llama-guard3:1b",
+                    "outcome": "failed",
+                    "response_excerpt": None,
+                }
+            ],
+            guard_model_name="llama-guard3:1b",
+        )
+        self.assertEqual(
+            summary, {"input": "Unavailable", "output": "Not run"}
+        )
+
     def test_human_risk_summary_identifies_input_tool_and_output_risk(self) -> None:
         summary = human_risk_summary(
             {
@@ -561,6 +802,7 @@ class DashboardDataTests(unittest.TestCase):
                 "timestamp": "2026-11-15T10:00:00+00:00",
                 "risk_level": "High",
                 "alert_reason": "injection",
+                "user_id": "user-1",
             },
             {
                 "id": "two",
@@ -587,7 +829,8 @@ class DashboardDataTests(unittest.TestCase):
             ),
             risk_levels=["High"],
             session_ids=["s1"],
-            query="INJECTION",
+            user_ids=["user-1"],
+            query="USER-1",
         )
         self.assertEqual([record["id"] for record in result], ["one"])
 
@@ -603,6 +846,16 @@ class DashboardDataTests(unittest.TestCase):
         self.assertEqual(
             session_activity_status(
                 {"ended_at": None, "last_activity_at": "2026-11-15T11:55:00+00:00"},
+                now=now,
+            ),
+            "Active",
+        )
+        self.assertEqual(
+            session_activity_status(
+                {
+                    "ended_at": float("nan"),
+                    "last_activity_at": "2026-11-15T11:55:00+00:00",
+                },
                 now=now,
             ),
             "Active",

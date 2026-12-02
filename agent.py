@@ -172,7 +172,7 @@ class DirectAgentRunner:
 
 def get_agent_executor(enable_tools: bool = True) -> DirectAgentRunner:
     """Constructs the configured local Ollama runner."""
-    model_name = os.environ.get("OLLAMA_MODEL", "qwen3:8b").strip()
+    model_name = os.environ.get("OLLAMA_MODEL", "qwen3:4b").strip()
     base_url = os.environ.get(
         "OLLAMA_BASE_URL", "http://localhost:11434"
     ).strip().rstrip("/")

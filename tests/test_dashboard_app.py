@@ -32,6 +32,20 @@ class DashboardEventDisplayTests(unittest.TestCase):
                     1250,
                     response_excerpt="I will look up the record.",
                 )
+                database.log_model_event(
+                    "inspection-interaction",
+                    "llama-guard3:1b",
+                    "completed",
+                    18,
+                    response_excerpt="safe",
+                )
+                database.log_model_event(
+                    "inspection-interaction",
+                    "llama-guard3:1b",
+                    "completed",
+                    22,
+                    response_excerpt="safe",
+                )
                 database.log_tool_event(
                     "inspection-interaction",
                     "inspection-session",
@@ -53,17 +67,33 @@ class DashboardEventDisplayTests(unittest.TestCase):
                     str(Path(__file__).resolve().parents[1] / "app.py"),
                     default_timeout=10,
                 )
-                dashboard.session_state["detailed_view"] = True
                 dashboard.run()
 
             self.assertEqual(len(dashboard.exception), 0)
             dataframe_content = "\n".join(
                 element.value.to_string() for element in dashboard.get("dataframe")
             )
+            markdown_content = "\n".join(
+                element.value for element in dashboard.get("markdown")
+            )
+            selectbox_labels = [
+                element.label for element in dashboard.get("selectbox")
+            ]
+            button_labels = [
+                element.label for element in dashboard.get("button")
+            ]
             self.assertIn("qwen3:8b", dataframe_content)
             self.assertIn("SecureDatabaseQuery", dataframe_content)
             self.assertIn("authorized", dataframe_content)
             self.assertIn("User Record: Alice", dataframe_content)
+            self.assertIn("Inspect interaction", selectbox_labels)
+            self.assertIn("Find a session to inspect", selectbox_labels)
+            self.assertIn("End selected session", button_labels)
+            self.assertIn("Chronological interaction trace", markdown_content)
+            self.assertIn("Recorded prompt", markdown_content)
+            self.assertIn("Llama Guard input: SAFE", markdown_content)
+            self.assertIn("Llama Guard output: SAFE", markdown_content)
+            self.assertNotIn("Unallowed input prompt", markdown_content)
 
 
 if __name__ == "__main__":

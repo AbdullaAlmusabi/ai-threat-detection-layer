@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -27,6 +27,17 @@ class GuardedApiTests(unittest.TestCase):
         self.api_token_patch = patch.dict(os.environ, {"API_AUTH_TOKEN": "test-token"})
         self.api_token_patch.start()
         self.addCleanup(self.api_token_patch.stop)
+        self.guard_enabled_patch = patch.dict(
+            os.environ,
+            {
+                "LLAMA_GUARD_ENABLED": "false",
+                "OLLAMA_MODEL": "qwen3:8b",
+                "OLLAMA_BASE_URL": "http://localhost:11434",
+                "AUTH_MODE": "local",
+            },
+        )
+        self.guard_enabled_patch.start()
+        self.addCleanup(self.guard_enabled_patch.stop)
         database.init_db()
         self.client_context = TestClient(api.app)
         self.client = self.client_context.__enter__()
@@ -116,6 +127,8 @@ class GuardedApiTests(unittest.TestCase):
             },
         )
         self.assertEqual(wrong_model.status_code, 400)
+        self.assertIn("qwen3:8b", wrong_model.json()["detail"])
+        self.assertIn("Refresh the model list", wrong_model.json()["detail"])
         self.assertEqual(tool_request.status_code, 501)
 
     def test_ollama_generate_load_request_is_forwarded_without_chat_inference(self) -> None:
@@ -129,7 +142,11 @@ class GuardedApiTests(unittest.TestCase):
             with patch("api.run_observational_pipeline") as pipeline:
                 response = self.client.post(
                     "/api/generate",
-                    json={"model": "qwen3:8b", "prompt": ""},
+                    json={
+                        "model": "qwen3:8b",
+                        "prompt": "",
+                        "keep_alive": -1,
+                    },
                 )
 
         self.assertEqual(response.status_code, 200)
@@ -137,9 +154,55 @@ class GuardedApiTests(unittest.TestCase):
         self.assertEqual(response.headers["content-type"], "application/x-ndjson")
         self.assertEqual(
             json.loads(urlopen_mock.call_args.args[0].data),
-            {"model": "qwen3:8b", "prompt": "", "stream": True},
+            {
+                "model": "qwen3:8b",
+                "prompt": "",
+                "stream": True,
+                "keep_alive": -1,
+            },
         )
         pipeline.assert_not_called()
+
+    def test_guard_model_can_only_be_preloaded_without_a_prompt(self) -> None:
+        upstream = MagicMock()
+        upstream.__enter__.return_value.read.return_value = (
+            b'{"model":"llama-guard3:1b","response":"","done":true}'
+        )
+        upstream.__enter__.return_value.headers.get.return_value = "application/json"
+        with patch("api.guard_enabled", return_value=True), patch(
+            "api.guard_model_name", return_value="llama-guard3:1b"
+        ), patch("api.urlopen", return_value=upstream) as urlopen_mock:
+            response = self.client.post(
+                "/api/generate",
+                json={
+                    "model": "llama-guard3:1b",
+                    "prompt": "",
+                    "stream": False,
+                    "keep_alive": -1,
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            json.loads(urlopen_mock.call_args.args[0].data),
+            {
+                "model": "llama-guard3:1b",
+                "prompt": "",
+                "stream": False,
+                "keep_alive": -1,
+            },
+        )
+        with patch("api.guard_enabled", return_value=True), patch(
+            "api.guard_model_name", return_value="llama-guard3:1b"
+        ):
+            rejected = self.client.post(
+                "/api/generate",
+                json={
+                    "model": "llama-guard3:1b",
+                    "prompt": "This must not bypass the guarded path.",
+                },
+            )
+        self.assertEqual(rejected.status_code, 400)
 
     def test_ollama_generate_prompt_uses_guarded_pipeline(self) -> None:
         with patch(
@@ -168,15 +231,49 @@ class GuardedApiTests(unittest.TestCase):
         )
         self.assertFalse(pipeline.call_args.kwargs["enable_tools"])
 
-    def test_ollama_tags_proxy_returns_backend_model_list(self) -> None:
+    def test_ollama_tags_lists_only_the_configured_model(self) -> None:
         upstream = MagicMock()
         upstream.__enter__.return_value.read.return_value = (
-            b'{"models":[{"name":"qwen3:8b"}]}'
+            b'{"models":[{"name":"qwen3:8b"},{"name":"qwen3:4b"},'
+            b'{"name":"llama-guard3:1b"}]}'
         )
         with patch("api.urlopen", return_value=upstream):
             response = self.client.get("/api/tags")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"models": [{"name": "qwen3:8b"}]})
+
+    def test_ollama_pull_forwards_only_the_configured_model(self) -> None:
+        upstream = MagicMock()
+        upstream.__enter__.return_value.read.return_value = (
+            b'{"status":"success"}\n'
+        )
+        upstream.__enter__.return_value.headers.get.return_value = (
+            "application/x-ndjson"
+        )
+        with patch("api.urlopen", return_value=upstream) as urlopen_mock:
+            response = self.client.post(
+                "/api/pull",
+                json={"model": "qwen3:8b", "stream": True},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text, '{"status":"success"}\n')
+        self.assertEqual(
+            urlopen_mock.call_args.args[0].full_url,
+            "http://localhost:11434/api/pull",
+        )
+        self.assertEqual(
+            json.loads(urlopen_mock.call_args.args[0].data),
+            {"model": "qwen3:8b", "stream": True},
+        )
+
+        with patch("api.urlopen") as urlopen_mock:
+            rejected = self.client.post(
+                "/api/pull",
+                json={"model": "qwen3:4b"},
+            )
+        self.assertEqual(rejected.status_code, 400)
+        urlopen_mock.assert_not_called()
 
     def test_ollama_root_health_probe_supports_get_and_head(self) -> None:
         get_response = self.client.get("/")
@@ -184,6 +281,80 @@ class GuardedApiTests(unittest.TestCase):
         self.assertEqual(get_response.status_code, 200)
         self.assertEqual(get_response.text, "Ollama is running")
         self.assertEqual(head_response.status_code, 200)
+
+    def test_browser_chat_routes_are_not_available(self) -> None:
+        self.assertEqual(self.client.get("/chat").status_code, 404)
+        self.assertEqual(self.client.post("/web/sessions").status_code, 404)
+
+    def test_ollama_desktop_routes_do_not_require_oidc_browser_session(self) -> None:
+        with patch("auth.auth_mode", return_value="oidc"), patch(
+            "api.run_observational_pipeline",
+            return_value="[Session: s | Risk: Low]\nAgent response: Guarded answer",
+        ) as pipeline:
+            session = self.client.get("https://testserver/auth/session")
+            chat = self.client.post(
+                "/api/chat",
+                json={
+                    "model": "qwen3:8b",
+                    "messages": [{"role": "user", "content": "hello"}],
+                },
+            )
+            generate = self.client.post(
+                "/api/generate",
+                json={"model": "qwen3:8b", "prompt": "hello", "stream": False},
+            )
+            completion = self.client.post(
+                "/v1/guarded/completions",
+                json={"prompt": "hello"},
+                headers={"Authorization": "Bearer test-token"},
+            )
+
+        self.assertEqual(session.status_code, 401)
+        self.assertEqual(chat.status_code, 200)
+        self.assertEqual(generate.status_code, 200)
+        self.assertEqual(completion.status_code, 200)
+        self.assertEqual(pipeline.call_count, 3)
+
+    def test_oidc_callback_stores_identity_and_returns_to_soc(self) -> None:
+        oidc_client = MagicMock()
+        oidc_client.authorize_access_token = AsyncMock(
+            return_value={
+                "userinfo": {
+                    "tid": "tenant-id",
+                    "oid": "object-id",
+                    "sub": "subject-id",
+                    "name": "SOC Admin",
+                    "preferred_username": "admin@example.test",
+                    "roles": ["SOC.Admin"],
+                }
+            }
+        )
+        with patch.dict(
+            os.environ, {"SOC_PUBLIC_URL": "https://soc.example.test"}
+        ), patch("auth.auth_mode", return_value="oidc"), patch(
+            "auth.oauth.create_client", return_value=oidc_client
+        ):
+            callback = self.client.get("/auth/callback", follow_redirects=False)
+            session = self.client.get("https://testserver/auth/session")
+
+        self.assertEqual(callback.status_code, 307)
+        self.assertEqual(callback.headers["location"], "https://soc.example.test")
+        self.assertEqual(
+            session.json(),
+            {
+                "user_id": "tenant-id:object-id",
+                "display_name": "SOC Admin",
+                "email": "admin@example.test",
+                "tenant_id": "tenant-id",
+                "is_admin": True,
+            },
+        )
+        oidc_client.authorize_access_token.assert_awaited_once()
+
+    def test_oidc_session_endpoint_requires_a_signed_in_user(self) -> None:
+        with patch("auth.auth_mode", return_value="oidc"):
+            response = self.client.get("/auth/session")
+        self.assertEqual(response.status_code, 401)
 
     def test_api_fails_closed_when_authentication_is_not_configured(self) -> None:
         with patch.dict(os.environ, {}, clear=True):

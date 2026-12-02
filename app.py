@@ -6,14 +6,18 @@ Provides real-time telemetry, risk metrics, and audit log inspection for session
 import sqlite3
 import html
 import json
+import os
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from typing import Optional
+import httpx
 import pandas as pd
 import streamlit as st
 
 from dashboard_data import (
     daily_risk_trend,
     filter_interactions,
+    guard_classification_summary,
     session_activity_status,
 )
 from database import (
@@ -28,6 +32,7 @@ from database import (
     get_policy_history,
     get_risk_policy,
     get_session_summaries,
+    get_session_interactions,
     init_db,
     save_risk_policy,
 )
@@ -38,6 +43,63 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+
+def require_dashboard_admin() -> dict:
+    """Stops before loading telemetry unless this browser is an SOC administrator."""
+    if os.environ.get("AUTH_MODE", "local").strip().casefold() != "oidc":
+        return {
+            "user_id": "local-development-user",
+            "display_name": "Local development administrator",
+            "email": None,
+            "is_admin": True,
+        }
+
+    cookie_name = os.environ.get("SESSION_COOKIE_NAME", "guardrail_session")
+    session_cookie = st.context.cookies.get(cookie_name)
+    if not session_cookie:
+        _show_admin_sign_in()
+        st.stop()
+
+    api_url = os.environ.get("API_INTERNAL_URL", "http://127.0.0.1:8000").rstrip("/")
+    try:
+        response = httpx.get(
+            f"{api_url}/auth/session",
+            cookies={cookie_name: session_cookie},
+            timeout=5,
+        )
+    except httpx.HTTPError as error:
+        st.error(f"Could not verify SOC administrator access: {error}")
+        st.stop()
+    if response.status_code == 401:
+        _show_admin_sign_in()
+        st.stop()
+    if response.status_code != 200:
+        st.error(f"Could not verify SOC administrator access (HTTP {response.status_code}).")
+        st.stop()
+
+    identity = response.json()
+    if not identity.get("is_admin"):
+        st.error("SOC access requires the configured administrator role.")
+        st.info("Use the guarded chat for conversations; only authorized administrators can view audit data.")
+        st.stop()
+    return identity
+
+
+def _show_admin_sign_in() -> None:
+    public_url = os.environ.get(
+        "OIDC_PUBLIC_BASE_URL", "http://127.0.0.1:11434"
+    ).rstrip("/")
+    st.title("SOC administrator sign-in")
+    st.info("Sign in with your organization account to view sessions and security telemetry.")
+    st.link_button(
+        "Continue with organization sign-in",
+        f"{public_url}/auth/login?next=%2Fchat",
+        type="primary",
+    )
+
+
+dashboard_user = require_dashboard_admin()
 
 st.markdown(
     """
@@ -361,6 +423,13 @@ st.markdown(
       border-radius: 12px;
       color: #e2e8f0;
     }
+    [data-testid="stAlert"] .stAlertContainer {
+      background: rgba(16,23,36,.92);
+      color: #e2e8f0;
+    }
+    [data-testid="stAlert"] .stAlertContainer p {
+      color: #e2e8f0;
+    }
     [data-testid="stAlert"] {
       border-color: rgba(251,113,133,.24);
     }
@@ -398,9 +467,18 @@ def load_audit_logs() -> pd.DataFrame:
     """Fetch interaction audit records from the configured SQLite database."""
     with closing(sqlite3.connect(DB_NAME)) as connection:
         return pd.read_sql_query(
-            "SELECT * FROM interactions ORDER BY timestamp DESC",
+            """
+            SELECT * FROM interactions ORDER BY timestamp DESC
+            """,
             connection,
         )
+
+
+def _reported_user_id(record: dict) -> str:
+    value = record.get("user_id")
+    if value is None or pd.isna(value):
+        return ""
+    return str(value).strip()
 
 
 def load_tool_events(interaction_id: str) -> pd.DataFrame:
@@ -420,7 +498,7 @@ def load_tool_events(interaction_id: str) -> pd.DataFrame:
 
 
 def load_model_events(interaction_id: str) -> pd.DataFrame:
-    """Fetch provider-call telemetry for one interaction."""
+    """Fetch model and guard-classification telemetry for one interaction."""
     with closing(sqlite3.connect(DB_NAME)) as connection:
         return pd.read_sql_query(
             """
@@ -438,6 +516,7 @@ def load_model_events(interaction_id: str) -> pd.DataFrame:
 def summarize_visible_risk(
     record: dict,
     tool_events: list[dict],
+    guard_classifications: Optional[dict[str, str]] = None,
 ) -> dict:
     """Creates plain-language input, tool, and output risk explanations."""
     prompt = str(record.get("prompt_excerpt") or "").strip()
@@ -454,11 +533,19 @@ def summarize_visible_risk(
     )
     surfaces = []
     if prompt:
-        label = (
-            "Prompt-injection input"
-            if "prompt injection" in reason.casefold()
-            else "Unallowed input prompt"
-        )
+        lowered_reason = reason.casefold()
+        if "prompt injection" in lowered_reason:
+            label = "Prompt-injection input"
+        elif "llama guard classified input as unsafe" in lowered_reason:
+            label = "Llama Guard flagged input"
+        elif "semantic baseline anomaly" in lowered_reason:
+            label = "Semantic risk signal"
+        elif "multi-turn jailbreak heuristic" in lowered_reason:
+            label = "Multi-turn risk signal"
+        elif "unauthorized tool" in lowered_reason or "out-of-bounds" in lowered_reason:
+            label = "Tool policy flag"
+        else:
+            label = "No input risk detected"
         surfaces.append(
             {"surface": "Input", "label": label, "detail": prompt}
         )
@@ -497,6 +584,15 @@ def summarize_visible_risk(
                 "detail": response or reason,
             }
         )
+    guard_classifications = guard_classifications or {}
+    if str(guard_classifications.get("output", "")).startswith("UNSAFE"):
+        surfaces.append(
+            {
+                "surface": "Output",
+                "label": "Llama Guard flagged output",
+                "detail": str(guard_classifications["output"]),
+            }
+        )
     if not surfaces:
         surfaces.append(
             {
@@ -510,6 +606,7 @@ def summarize_visible_risk(
         "surfaces": surfaces,
     }
 
+admin_name = html.escape(str(dashboard_user.get("display_name") or "Administrator"))
 st.markdown(
     """
     <div class="app-header">
@@ -520,9 +617,9 @@ st.markdown(
           <div class="brand-subtitle">AI Threat Detection Console</div>
         </div>
       </div>
-      <div class="system-state"><span class="system-dot"></span> Local policy engine online</div>
+      <div class="system-state"><span class="system-dot"></span> SOC administrator: __ADMIN_NAME__</div>
     </div>
-    """,
+    """.replace("__ADMIN_NAME__", admin_name),
     unsafe_allow_html=True,
 )
 
@@ -538,12 +635,17 @@ except (sqlite3.Error, ValueError) as error:
     raise RuntimeError("SOC dashboard initialization failed") from error
 
 if "detailed_view" not in st.session_state:
-    st.session_state["detailed_view"] = False
+    st.session_state["detailed_view"] = True
 
 # --- Sidebar Controls & Filters ---
 st.sidebar.header("🎛️ SOC Controls")
 st.sidebar.caption("Risk policy settings are stored in the project's SQLite database.")
-st.sidebar.warning("This dashboard has no login; only expose it to trusted administrators.")
+if os.environ.get("AUTH_MODE", "local").strip().casefold() == "oidc":
+    st.sidebar.success("Organization sign-in active; administrator role verified.")
+else:
+    st.sidebar.warning(
+        "Local development authentication only. Do not expose this deployment to multiple users."
+    )
 
 with st.sidebar.form("risk_policy_form"):
     st.subheader("Risk response policy")
@@ -655,7 +757,7 @@ if st.session_state["detailed_view"]:
         }
         .triage-row {
           display: grid;
-          grid-template-columns: 52px 58px minmax(0, 1fr) 90px;
+          grid-template-columns: 52px 58px minmax(0, 1fr);
           align-items: center;
           min-height: 60px;
           padding: .52rem .75rem;
@@ -702,11 +804,6 @@ if st.session_state["detailed_view"]:
           white-space: nowrap;
           overflow: hidden;
           text-overflow: ellipsis;
-        }
-        .triage-action {
-          color: #7dd3fc;
-          text-align: right;
-          font-size: .68rem;
         }
         .vector-list { padding: .52rem .72rem .72rem; }
         .vector-row {
@@ -769,14 +866,28 @@ if st.session_state["detailed_view"]:
             options=all_sessions,
             default=all_sessions,
         )
+        all_users = (
+            df["user_id"].dropna().astype(str).unique().tolist()
+            if "user_id" in df.columns
+            else []
+        )
+        user_filter = st.sidebar.multiselect(
+            "Filter by reported ID",
+            options=all_users,
+            default=all_users,
+        )
+        if len(user_filter) == len(all_users):
+            user_filter = None
     else:
         risk_filter = ["Low", "Medium", "High"]
         session_filter = []
+        user_filter = []
 else:
     time_window = "All time"
     search_query = ""
     risk_filter = None
     session_filter = None
+    user_filter = None
 
 window_durations = {
     "Past hour": timedelta(hours=1),
@@ -796,6 +907,7 @@ filtered_records = filter_interactions(
     end_time=window_end if window_start else None,
     risk_levels=risk_filter,
     session_ids=session_filter,
+    user_ids=user_filter,
     query=search_query,
 )
 filtered_df = pd.DataFrame(filtered_records, columns=df.columns)
@@ -817,7 +929,90 @@ low_risks = len(filtered_df[filtered_df["risk_level"] == "Low"]) if not filtered
 blocked_requests = len(filtered_df[filtered_df["outcome"] == "blocked"]) if not filtered_df.empty else 0
 failed_requests = len(filtered_df[filtered_df["outcome"] == "failed"]) if not filtered_df.empty else 0
 
-button_label = "Hide detailed view" if st.session_state["detailed_view"] else "Open detailed view"
+st.markdown(
+    '<div class="section-heading"><h3>Session investigation</h3>'
+    '<span>Ollama Desktop activity · chronological traces</span></div>',
+    unsafe_allow_html=True,
+)
+st.info(
+    "Sessions are grouped by source address and model; people behind a shared address "
+    "may be combined. Ollama Desktop does not provide verified person identity. "
+    "Recorded user IDs are caller-reported, so per-person blocking is unavailable."
+)
+session_rows = session_df.copy()
+sessions_by_id = {}
+selected_session_id = None
+selected_session = None
+if session_rows.empty:
+    st.info("No sessions have been recorded yet.")
+else:
+    session_rows["activity_status"] = session_rows.apply(
+        lambda record: session_activity_status(record.to_dict()), axis=1
+    )
+    reported_ids = {}
+    if not df.empty and "user_id" in df.columns:
+        for session_id, group in df.groupby("session_id"):
+            values = group["user_id"].dropna().astype(str)
+            reported_ids[str(session_id)] = (
+                values.iloc[0].strip() if not values.empty else ""
+            )
+    session_rows["recorded_user_id"] = session_rows["session_id"].map(
+        lambda value: reported_ids.get(str(value)) or "Unverified"
+    )
+    session_summary_columns = [
+        "session_id",
+        "recorded_user_id",
+        "started_at",
+        "last_activity_at",
+        "activity_status",
+        "interaction_count",
+        "high_count",
+        "medium_count",
+    ]
+    session_metrics = st.columns(3)
+    with session_metrics[0]:
+        st.metric("Sessions", len(session_rows))
+    with session_metrics[1]:
+        st.metric("Open sessions", int(session_rows["ended_at"].isna().sum()))
+    with session_metrics[2]:
+        high_risk_sessions = int(
+            (session_rows["high_count"].fillna(0).astype(int) > 0).sum()
+        )
+        st.metric("Sessions with high risk", high_risk_sessions)
+    st.dataframe(
+        session_rows[session_summary_columns].head(8),
+        width="stretch",
+        hide_index=True,
+    )
+    sessions_by_id = {
+        str(row["session_id"]): row
+        for row in session_rows.to_dict("records")
+    }
+    session_options = list(sessions_by_id)
+
+    def format_session(session_id: str) -> str:
+        session = sessions_by_id[session_id]
+        return (
+            f"{session.get('last_activity_at') or 'Unknown time'} · "
+            f"{session.get('interaction_count') or 0} interactions · "
+            f"{session.get('high_count') or 0} high risk · {session_id}"
+        )
+
+    if st.session_state.get("inspected_session") not in session_options:
+        st.session_state["inspected_session"] = session_options[0]
+    selected_session_id = st.selectbox(
+        "Find a session to inspect",
+        options=session_options,
+        format_func=format_session,
+        key="inspected_session",
+    )
+    selected_session = sessions_by_id[selected_session_id]
+
+button_label = (
+    "Close admin workspace"
+    if st.session_state["detailed_view"]
+    else "Open admin workspace"
+)
 header_left, header_right = st.columns([5, 1])
 with header_right:
     if st.button(button_label, type="primary", use_container_width=True):
@@ -833,9 +1028,18 @@ latest_record = (
 if latest_record:
     latest_id = latest_record["id"]
     latest_tool_events = load_tool_events(latest_id).to_dict("records")
+    latest_model_events = load_model_events(latest_id).to_dict("records")
+    guard_classifications = guard_classification_summary(
+        latest_model_events,
+        guard_model_name=(
+            os.environ.get("LLAMA_GUARD_MODEL", "llama-guard3:1b").strip()
+            or "llama-guard3:1b"
+        ),
+    )
     risk_summary = summarize_visible_risk(
         latest_record,
         latest_tool_events,
+        guard_classifications,
     )
     risk_level = risk_summary["risk_level"]
 
@@ -855,6 +1059,14 @@ if latest_record:
     timestamp = html.escape(str(latest_record.get("timestamp") or "Unknown time"))
     session_id = html.escape(str(latest_record.get("session_id") or "Unknown session"))
     outcome = html.escape(str(latest_record.get("outcome") or "Unknown"))
+    recorded_user_id = _reported_user_id(latest_record)
+    user_id = html.escape(recorded_user_id)
+    attribution = (
+        f"Reported ID {user_id}" if recorded_user_id else "Identity unverified"
+    )
+    attribution_title = (
+        f"Reported caller ID · {user_id}" if recorded_user_id else "Unattributed session"
+    )
     user_prompt = html.escape(
         str(latest_record.get("prompt_excerpt") or "No prompt captured")
     )
@@ -862,14 +1074,16 @@ if latest_record:
         str(latest_record.get("response_excerpt") or "No model output captured")
     )
     policy_action = html.escape(str(latest_record.get("policy_action") or "warn"))
+    input_guard = html.escape(guard_classifications["input"])
+    output_guard = html.escape(guard_classifications["output"])
 
     st.markdown(
         f"""
         <div class="overview-grid">
           <div class="context-card">
             <div class="eyebrow">Latest interaction</div>
-            <div class="context-title">Prompt evaluated by the threat guardrail</div>
-            <div class="context-meta">{timestamp} · Session {session_id} · Outcome {outcome}</div>
+            <div class="context-title">{attribution_title}</div>
+            <div class="context-meta">{timestamp} · {attribution} · Session {session_id} · Outcome {outcome}</div>
           </div>
           <div class="status-card {status_class}">
             <div class="status-label">Risk classification</div>
@@ -890,11 +1104,11 @@ if latest_record:
             <div class="flow-line"></div>
             <div class="flow-node guardrail">
               <div class="node-kicker"><span class="node-icon">SG</span> ShieldGuard</div>
-              <div class="node-copy">Threat detection<br>Tool policy · Prompt analysis<br>Risk action: {policy_action}</div>
+              <div class="node-copy">Llama Guard input: {input_guard}<br>Rules/session risk: {risk_level}<br>Policy action: {policy_action}<br>Llama Guard output: {output_guard}</div>
             </div>
             <div class="flow-line"></div>
             <div class="flow-node">
-              <div class="node-kicker"><span class="node-icon">OUT</span> Model output</div>
+              <div class="node-kicker"><span class="node-icon">OUT</span> Model output · Llama Guard {output_guard}</div>
               <div class="node-copy">{output_text}</div>
             </div>
           </div>
@@ -1019,9 +1233,11 @@ if st.session_state["detailed_view"]:
             risk_label = str(row.get("risk_level") or "Low")
             outcome_label = str(row.get("outcome") or "processing").replace("_", " ")
             title = str(row.get("alert_reason") or "Interaction evaluated")
+            owner_id = _reported_user_id(row)
+            owner = f"Reported ID {owner_id}" if owner_id else "Identity unverified"
             meta = (
-                f"{str(row.get('timestamp') or '')} "
-                f"· {str(row.get('session_id') or '')}"
+                f"{str(row.get('timestamp') or '')} · {owner} "
+                f"· Session {str(row.get('session_id') or '')}"
             )
             triage_html += (
                 '<div class="triage-row">'
@@ -1031,7 +1247,6 @@ if st.session_state["detailed_view"]:
                 f'<div class="triage-title">{html.escape(title[:100])}</div>'
                 f'<div class="triage-meta">{html.escape(meta[:180])}</div>'
                 '</div>'
-                '<div class="triage-action">Inspect →</div>'
                 '</div>'
             )
     triage_html += "</div>"
@@ -1045,10 +1260,23 @@ if st.session_state["detailed_view"]:
         if st.session_state["inspected_interaction"] not in interaction_ids:
             st.session_state["inspected_interaction"] = interaction_ids[0]
 
+        interaction_labels = {}
+        for row in triage_df.to_dict("records"):
+            recorded_id = _reported_user_id(row)
+            attribution = (
+                f"Reported ID {recorded_id}"
+                if recorded_id
+                else "Identity unverified"
+            )
+            interaction_labels[row["id"]] = (
+                f"{row.get('risk_level', 'Unknown')} · {attribution} · "
+                f"{row.get('timestamp', '')}"
+            )
         selected_id = st.selectbox(
             "Inspect interaction",
             options=interaction_ids,
             index=interaction_ids.index(st.session_state["inspected_interaction"]),
+            format_func=interaction_labels.get,
             key="inspected_interaction",
         )
         record = triage_df[triage_df["id"] == selected_id].iloc[0]
@@ -1102,22 +1330,22 @@ if st.session_state["detailed_view"]:
                 st.success("Continue monitoring; no critical policy action is indicated.")
             st.write("1. Validate the prompt and tool arguments.")
             st.write("2. Confirm the configured policy outcome.")
-            st.write("3. Review provider and tool telemetry.")
+            st.write("3. Review model, guard, and tool telemetry.")
             st.write("4. Export the interaction as audit evidence.")
 
         model_events = load_model_events(str(selected_id))
         tool_events = load_tool_events(str(selected_id))
         st.markdown(
             '<div class="section-heading"><h3>Execution trace</h3>'
-            '<span>Provider output and tool authorization for this interaction</span></div>',
+            '<span>Model and guard decisions, plus tool authorization for this interaction</span></div>',
             unsafe_allow_html=True,
         )
         provider_tab, tool_tab = st.tabs(
-            ["Model/provider calls", "Tool-call events"]
+            ["Model and guard calls", "Tool-call events"]
         )
         with provider_tab:
             if model_events.empty:
-                st.info("No model/provider calls were recorded for this interaction.")
+                st.info("No model or guard calls were recorded for this interaction.")
             else:
                 st.dataframe(model_events, width="stretch", hide_index=True)
         with tool_tab:
@@ -1130,25 +1358,79 @@ if st.session_state["detailed_view"]:
         '<div class="section-heading"><h3>Operational records</h3><span>Audit tables and exports</span></div>',
         unsafe_allow_html=True,
     )
-    sessions_tab, audit_tab, policy_tab = st.tabs(
-        ["Sessions", "Interaction audit", "Policy history"]
+    trace_tab, audit_tab, policy_tab = st.tabs(
+        ["Session trace", "Interaction audit", "Policy history"]
     )
-    with sessions_tab:
-        if visible_sessions.empty:
-            st.info("No sessions match the selected view.")
+    with trace_tab:
+        if selected_session is None or selected_session_id is None:
+            st.info("There is no session available to inspect.")
         else:
-            st.dataframe(visible_sessions, width="stretch", hide_index=True)
-            active_sessions = visible_sessions[
-                visible_sessions["ended_at"].isna()
-            ]["session_id"].tolist()
-            if active_sessions:
-                with st.expander("Session lifecycle controls"):
-                    session_to_close = st.selectbox("End an open session", active_sessions)
-                    confirm = st.checkbox("Confirm permanent session close")
-                    if st.button("End selected session", disabled=not confirm):
+            session_interactions = get_session_interactions(selected_session_id)
+            st.markdown("#### Chronological interaction trace")
+            st.caption(
+                "Stored prompt and response excerpts are redacted; they are read-only "
+                "audit records, not a chat interface."
+            )
+            if not session_interactions:
+                st.info("This session has no recorded interactions.")
+            for index, interaction in enumerate(session_interactions):
+                risk = str(interaction.get("risk_level") or "Unknown").upper()
+                heading = (
+                    f"{risk} · {interaction.get('timestamp') or 'Unknown time'} · "
+                    f"{str(interaction.get('outcome') or 'unknown').replace('_', ' ')}"
+                )
+                with st.expander(heading, expanded=index == 0):
+                    st.caption(
+                        f"Policy: {interaction.get('policy_action') or 'unknown'} · "
+                        f"Interaction: {interaction.get('id')}"
+                    )
+                    st.markdown("**Recorded prompt**")
+                    st.write(
+                        interaction.get("prompt_excerpt")
+                        or "No prompt excerpt recorded."
+                    )
+                    st.markdown("**Recorded response**")
+                    st.write(
+                        interaction.get("response_excerpt")
+                        or "No response excerpt recorded."
+                    )
+                    st.write(
+                        f"Risk reason: {interaction.get('alert_reason') or 'None recorded'}"
+                    )
+                    model_events = load_model_events(str(interaction["id"]))
+                    tool_events = load_tool_events(str(interaction["id"]))
+                    st.markdown("**Guard, model, and tool execution flow**")
+                    if model_events.empty:
+                        st.info("No model or guard events were recorded.")
+                    else:
+                        st.dataframe(
+                            model_events,
+                            width="stretch",
+                            hide_index=True,
+                        )
+                    if tool_events.empty:
+                        st.caption("No tool calls were recorded.")
+                    else:
+                        st.dataframe(
+                            tool_events,
+                            width="stretch",
+                            hide_index=True,
+                        )
+
+            if selected_session.get("activity_status") != "Ended":
+                with st.expander("Session lifecycle"):
+                    confirm_end = st.checkbox(
+                        "Confirm ending this session",
+                        key=f"confirm_end_{selected_session_id}",
+                    )
+                    if st.button(
+                        "End selected session",
+                        disabled=not confirm_end,
+                        key=f"end_session_{selected_session_id}",
+                    ):
                         try:
-                            end_session(session_to_close)
-                            st.success(f"Session {session_to_close} ended.")
+                            end_session(selected_session_id)
+                            st.success("Session ended.")
                             st.rerun()
                         except (sqlite3.Error, ValueError) as error:
                             st.error(f"Could not end session: {error}")
@@ -1198,6 +1480,11 @@ if st.session_state["detailed_view"]:
             )
 
 st.caption(
-    "Audit excerpts are redacted; policy and interaction lifecycle changes are recorded. "
-    "Dashboard access is not authenticated, and local SQLite file access is not restricted."
+    "Audit excerpts are redacted. Ollama Desktop sessions are traceable, but person-level "
+    "attribution and blocking require a trusted identity integration."
 )
+if os.environ.get("AUTH_MODE", "local").strip().casefold() != "oidc":
+    st.warning(
+        "Local development mode is for single-machine testing. Configure OIDC and an "
+        "administrator role before exposing the SOC to multiple administrators."
+    )

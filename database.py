@@ -303,15 +303,18 @@ def start_session(session_id: str) -> None:
     now = _utc_now()
     with _connection() as conn:
         existing = conn.execute(
-            "SELECT ended_at FROM sessions WHERE session_id = ?", (session_id,)
+            "SELECT ended_at FROM sessions WHERE session_id = ?",
+            (session_id,),
         ).fetchone()
         if existing and existing["ended_at"] is not None:
             raise ValueError(f"Session is already closed: {session_id}")
-        conn.execute(
-            "INSERT OR IGNORE INTO sessions "
-            "(session_id, started_at, last_activity_at) VALUES (?, ?, ?)",
-            (session_id, now, now),
-        )
+        if not existing:
+            conn.execute(
+                "INSERT INTO sessions "
+                "(session_id, started_at, last_activity_at) "
+                "VALUES (?, ?, ?)",
+                (session_id, now, now),
+            )
 
 
 def end_session(session_id: str) -> None:
@@ -322,6 +325,18 @@ def end_session(session_id: str) -> None:
             "WHERE session_id = ? AND ended_at IS NULL",
             (_utc_now(), session_id),
         )
+
+
+def get_session_interactions(
+    session_id: str,
+) -> list[Dict[str, Any]]:
+    """Returns chronological interaction records for one session."""
+    with _connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM interactions WHERE session_id = ? ORDER BY timestamp",
+            (session_id,),
+        )
+        return [dict(row) for row in rows]
 
 
 def log_interaction(

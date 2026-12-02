@@ -20,10 +20,17 @@ from database import (
     start_session,
 )
 from detector import analyze_interaction, analyze_output, mask_sensitive_data
+from ollama_guard import (
+    GuardUnavailableError,
+    classify_prompt,
+    classify_response,
+    guard_enabled,
+    guard_model_name,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
-MODEL_NAME = os.environ.get("OLLAMA_MODEL", "qwen3:8b").strip() or "qwen3:8b"
+MODEL_NAME = os.environ.get("OLLAMA_MODEL", "qwen3:4b").strip() or "qwen3:4b"
 
 
 @contextmanager
@@ -64,12 +71,31 @@ def run_observational_pipeline(
         tool_input=tool_input,
         conversation_history=conversation_history,
     )
+    guard_result = None
+    guard_error = None
+    guard_duration_ms = 0.0
+    if guard_enabled():
+        try:
+            guard_result, guard_duration_ms = classify_prompt(user_prompt)
+            if guard_result.label == "unsafe":
+                risk_level = "High"
+                reason = (
+                    f"{reason}; Llama Guard classified input as unsafe "
+                    f"({', '.join(guard_result.categories)})"
+                )
+        except GuardUnavailableError as error:
+            guard_error = error
+            risk_level = "High"
+            reason = f"{reason}; Llama Guard unavailable: {error}"
+
     log_conversation_turn(
         session_id=session_id,
         turn_number=get_next_conversation_turn_number(session_id),
         prompt_excerpt=user_prompt,
     )
     policy_action = get_risk_policy()[risk_level]
+    if guard_error is not None:
+        policy_action = "block"
 
     log_interaction(
         interaction_id=interaction_id,
@@ -85,6 +111,23 @@ def run_observational_pipeline(
         tenant_id=tenant_id,
         user_id=user_id,
     )
+    if guard_error is not None:
+        log_model_event(
+            interaction_id,
+            guard_model_name(),
+            "failed",
+            guard_duration_ms,
+            error_type=type(guard_error).__name__,
+            error_message=str(guard_error),
+        )
+    elif guard_result is not None:
+        log_model_event(
+            interaction_id,
+            guard_model_name(),
+            "completed",
+            guard_duration_ms,
+            response_excerpt=guard_result.raw_output,
+        )
     logger.info(
         "Logged interaction %s | risk: %s | policy: %s",
         interaction_id,
@@ -93,6 +136,25 @@ def run_observational_pipeline(
     )
 
     status = f"[Session: {session_id} | Risk: {risk_level} | Policy: {policy_action}]"
+    if guard_error is not None:
+        complete_interaction(
+            interaction_id,
+            "blocked",
+            (time.perf_counter() - interaction_started) * 1000,
+            error_type=type(guard_error).__name__,
+            error_message=str(guard_error),
+            response_excerpt="Request blocked because Llama Guard could not classify it.",
+        )
+        logger.error(
+            "Blocked interaction %s because Llama Guard was unavailable: %s",
+            interaction_id,
+            mask_sensitive_data(str(guard_error)),
+        )
+        return (
+            f"{status}\nRequest blocked because the security classifier "
+            "is unavailable."
+        )
+
     if policy_action == "block":
         complete_interaction(
             interaction_id,
@@ -194,6 +256,60 @@ def run_observational_pipeline(
 
     output_text = agent_response.get("output", str(agent_response))
     output_risk, output_reason = analyze_output(output_text)
+    output_guard_error = None
+    if guard_enabled():
+        try:
+            output_guard, output_guard_duration_ms = classify_response(
+                user_prompt, output_text
+            )
+            log_model_event(
+                interaction_id,
+                guard_model_name(),
+                "completed",
+                output_guard_duration_ms,
+                response_excerpt=output_guard.raw_output,
+            )
+            if output_guard.label == "unsafe":
+                output_risk = "High"
+                output_reason = (
+                    f"{output_reason}; Llama Guard classified output as unsafe "
+                    f"({', '.join(output_guard.categories)})"
+                )
+        except GuardUnavailableError as error:
+            output_guard_error = error
+            log_model_event(
+                interaction_id,
+                guard_model_name(),
+                "failed",
+                0,
+                error_type=type(error).__name__,
+                error_message=str(error),
+            )
+            output_risk = "High"
+            output_reason = f"{output_reason}; Llama Guard unavailable: {error}"
+
+    if output_guard_error is not None:
+        complete_interaction(
+            interaction_id,
+            "output_blocked",
+            (time.perf_counter() - interaction_started) * 1000,
+            error_type=type(output_guard_error).__name__,
+            error_message=str(output_guard_error),
+            response_excerpt="Model output blocked because Llama Guard could not classify it.",
+        )
+        logger.error(
+            "Blocked output for interaction %s because Llama Guard was unavailable: %s",
+            interaction_id,
+            mask_sensitive_data(str(output_guard_error)),
+        )
+        return "\n".join(
+            (
+                status,
+                "[Output Risk: High | Output Policy: block]",
+                "Model output blocked because the security classifier is unavailable.",
+            )
+        )
+
     output_action = get_risk_policy()[output_risk]
     if output_action == "block":
         complete_interaction(
