@@ -1,0 +1,4 @@
+Document retention policy
+
+Customer invoices are retained for seven years. Access must be limited to staff with
+an approved business need, and records must not be sent to personal email accounts.

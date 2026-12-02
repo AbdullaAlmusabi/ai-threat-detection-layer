@@ -285,14 +285,90 @@ function Wait-ForReady {
     throw "The guarded API did not become ready at http://127.0.0.1:11434. Inspect services with 'docker compose logs api proxy ollama'."
 }
 
-if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-    throw "Docker CLI was not found. Install Docker Desktop, start it, then run this script again."
+function Get-DockerRuntimeInfo {
+    try {
+        $output = & docker info --format '{{json .Runtimes}}' 2>&1
+        $exitCode = $LASTEXITCODE
+    }
+    catch {
+        return [pscustomobject]@{
+            Available = $false
+            RuntimeJson = $null
+            Error = $_.Exception.Message
+        }
+    }
+
+    if ($exitCode -eq 0) {
+        return [pscustomobject]@{
+            Available = $true
+            RuntimeJson = ($output -join [Environment]::NewLine)
+            Error = $null
+        }
+    }
+
+    return [pscustomobject]@{
+        Available = $false
+        RuntimeJson = $null
+        Error = ($output -join [Environment]::NewLine)
+    }
 }
 
-$dockerRuntimes = & docker info --format '{{json .Runtimes}}' 2>$null
-if ($LASTEXITCODE -ne 0) {
-    throw "Docker is installed but its engine is not available. Start Docker Desktop, wait until it is running, then retry."
+function Get-DockerDesktopPath {
+    $candidates = @()
+    if (-not [string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+        $candidates += Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $candidates += Join-Path $env:LOCALAPPDATA "Programs\Docker\Docker Desktop.exe"
+        $candidates += Join-Path $env:LOCALAPPDATA "Programs\DockerDesktop\Docker Desktop.exe"
+    }
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+            return $candidate
+        }
+    }
+
+    return $null
 }
+
+function Ensure-DockerEngine {
+    $engine = Get-DockerRuntimeInfo
+    if ($engine.Available) {
+        return $engine.RuntimeJson
+    }
+
+    $dockerDesktopPath = Get-DockerDesktopPath
+    if ($null -eq $dockerDesktopPath) {
+        throw "Docker's engine is unavailable and Docker Desktop was not found in its standard install locations. Start Docker Desktop manually, then rerun this script. Last check: $($engine.Error)"
+    }
+
+    if (-not (Get-Process -Name "Docker Desktop" -ErrorAction SilentlyContinue)) {
+        Write-Host "Starting Docker Desktop and waiting for its engine."
+        Start-Process -FilePath $dockerDesktopPath
+    }
+    else {
+        Write-Host "Docker Desktop is open; waiting for its engine."
+    }
+
+    $deadline = (Get-Date).AddMinutes(5)
+    do {
+        Start-Sleep -Seconds 5
+        $engine = Get-DockerRuntimeInfo
+        if ($engine.Available) {
+            Write-Host "Docker engine is ready."
+            return $engine.RuntimeJson
+        }
+    } while ((Get-Date) -lt $deadline)
+
+    throw "Docker Desktop did not make its engine available within 5 minutes. Check Docker Desktop and retry. Last check: $($engine.Error)"
+}
+
+if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+    throw "Docker CLI was not found. Install Docker Desktop, then run this script again."
+}
+
+$dockerRuntimes = Ensure-DockerEngine
 
 if ((Get-Command nvidia-smi -ErrorAction SilentlyContinue) -and $dockerRuntimes -match '"nvidia"\s*:') {
     $script:ComposeFileArguments += @("-f", "docker-compose.gpu.yml")
@@ -342,8 +418,10 @@ foreach ($model in $modelsToVerify) {
 }
 
 Write-Host ""
-Write-Host "Ollama Desktop endpoint: http://127.0.0.1:11434"
+Write-Host "Guarded Ollama endpoint: http://127.0.0.1:11434"
 Write-Host "SOC dashboard:          http://127.0.0.1:8501"
 Write-Host "Compatibility endpoint: http://127.0.0.1:8080"
 Write-Host ""
 Write-Host "Keep Ollama Desktop on the trusted local machine; the bridge does not verify end-user identity."
+Write-Host "Opening the SOC dashboard in your default browser."
+Start-Process -FilePath "http://127.0.0.1:8501"

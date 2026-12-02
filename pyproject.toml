@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shieldguard"
+version = "0.4.0"
+description = "Inspecting security gateway and SOC console for local Ollama LLM traffic"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+
+[project.scripts]
+shieldguard = "shieldguard.launcher:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+shieldguard = ["soc/static/*"]

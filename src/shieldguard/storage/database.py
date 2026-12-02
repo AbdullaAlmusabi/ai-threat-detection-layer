@@ -10,17 +10,25 @@ import uuid
 import hashlib
 import os
 from contextlib import closing, contextmanager
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+from shieldguard.paths import DEFAULT_DATABASE
 from typing import Any, Dict, Generator, Mapping, Optional
 
-from detector import mask_sensitive_data
+from shieldguard.detection.detector import (
+    DEFAULT_DETECTOR_SETTINGS,
+    DetectorSettings,
+    mask_sensitive_data,
+    validate_detector_settings,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DB_FOLDER = Path(__file__).resolve().parent / "database"
-DB_NAME = os.environ.get("DATABASE_PATH", str(DB_FOLDER / "security_logs.db"))
+DB_FOLDER = DEFAULT_DATABASE.parent
+DB_NAME = os.environ.get("DATABASE_PATH", str(DEFAULT_DATABASE))
 RISK_LEVELS = ("Low", "Medium", "High")
 POLICY_ACTIONS = ("allow", "warn", "block")
 DEFAULT_RISK_POLICY = {risk_level: "warn" for risk_level in RISK_LEVELS}
@@ -155,6 +163,8 @@ def init_db() -> None:
             "model_name": "TEXT",
             "tenant_id": "TEXT",
             "user_id": "TEXT",
+            "client_label": "TEXT",
+            "client_id": "TEXT",
         }
         for column, definition in migrations.items():
             if column not in columns:
@@ -168,6 +178,16 @@ def init_db() -> None:
                 started_at TEXT NOT NULL,
                 last_activity_at TEXT NOT NULL,
                 ended_at TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS session_access_events (
+                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                action TEXT NOT NULL CHECK(action IN ('blocked', 'unblocked')),
+                changed_by TEXT NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES sessions(session_id)
             )
         """)
         cursor.execute("""
@@ -228,6 +248,15 @@ def init_db() -> None:
             )
         """)
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS detector_settings_events (
+                event_id TEXT PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                changed_by TEXT NOT NULL,
+                previous_settings TEXT NOT NULL,
+                new_settings TEXT NOT NULL
+            )
+        """)
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS interaction_events (
                 event_id TEXT PRIMARY KEY,
                 interaction_id TEXT NOT NULL,
@@ -257,6 +286,42 @@ def init_db() -> None:
                 prompt_excerpt TEXT NOT NULL,
                 FOREIGN KEY(session_id) REFERENCES sessions(session_id),
                 UNIQUE(session_id, turn_number)
+            )
+        """)
+        session_columns = {
+            row["name"] for row in cursor.execute("PRAGMA table_info(sessions)")
+        }
+        if "client_id" not in session_columns:
+            cursor.execute("ALTER TABLE sessions ADD COLUMN client_id TEXT")
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS clients (
+                client_id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                source_ip TEXT,
+                app TEXT,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                blocked INTEGER NOT NULL DEFAULT 0,
+                blocked_changed_at TEXT,
+                blocked_changed_by TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS conversation_chain (
+                link_hash TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (client_id, link_hash)
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS conversation_links (
+                fingerprint TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                linked_at TEXT NOT NULL
             )
         """)
         cursor.execute(
@@ -317,6 +382,15 @@ def start_session(session_id: str) -> None:
             )
 
 
+def is_session_ended(session_id: str) -> bool:
+    """True when an administrator (or a caller) has closed this session."""
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT ended_at FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    return bool(row and row["ended_at"])
+
+
 def end_session(session_id: str) -> None:
     """Marks a session as ended without changing its interaction records."""
     with _connection() as conn:
@@ -325,6 +399,122 @@ def end_session(session_id: str) -> None:
             "WHERE session_id = ? AND ended_at IS NULL",
             (_utc_now(), session_id),
         )
+
+
+def is_session_blocked(session_id: str) -> bool:
+    """Returns whether the latest administrator action blocks this session."""
+    with _connection() as conn:
+        row = conn.execute(
+            """
+            SELECT action FROM session_access_events
+            WHERE session_id = ?
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (session_id,),
+        ).fetchone()
+    return row is not None and row["action"] == "blocked"
+
+
+def block_session(
+    session_id: str,
+    changed_by: str = "dashboard operator",
+) -> None:
+    """Blocks future requests carrying this client session's identifier."""
+    if not session_id.strip():
+        raise ValueError("session_id must not be empty")
+    safe_changed_by = mask_sensitive_data(
+        changed_by.strip() or "dashboard operator"
+    )
+    with _connection() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if exists is None:
+            raise ValueError("Cannot block a session that has not been recorded")
+        previous = conn.execute(
+            """
+            SELECT action FROM session_access_events
+            WHERE session_id = ?
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (session_id,),
+        ).fetchone()
+        if previous is not None and previous["action"] == "blocked":
+            return
+        conn.execute(
+            """
+            INSERT INTO session_access_events
+                (session_id, timestamp, action, changed_by)
+            VALUES (?, ?, 'blocked', ?)
+            """,
+            (session_id, _utc_now(), safe_changed_by),
+        )
+    append_audit_record(
+        "session_access_change",
+        session_id,
+        {"action": "blocked", "changed_by": safe_changed_by},
+    )
+
+
+def unblock_session(
+    session_id: str,
+    changed_by: str = "dashboard operator",
+) -> None:
+    """Allows a previously blocked client session to resume."""
+    if not session_id.strip():
+        raise ValueError("session_id must not be empty")
+    safe_changed_by = mask_sensitive_data(
+        changed_by.strip() or "dashboard operator"
+    )
+    with _connection() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if exists is None:
+            raise ValueError("Cannot unblock a session that has not been recorded")
+        previous = conn.execute(
+            """
+            SELECT action FROM session_access_events
+            WHERE session_id = ?
+            ORDER BY sequence DESC
+            LIMIT 1
+            """,
+            (session_id,),
+        ).fetchone()
+        if previous is None or previous["action"] != "blocked":
+            return
+        conn.execute(
+            """
+            INSERT INTO session_access_events
+                (session_id, timestamp, action, changed_by)
+            VALUES (?, ?, 'unblocked', ?)
+            """,
+            (session_id, _utc_now(), safe_changed_by),
+        )
+    append_audit_record(
+        "session_access_change",
+        session_id,
+        {"action": "unblocked", "changed_by": safe_changed_by},
+    )
+
+
+def get_session_access_history(session_id: str) -> list[Dict[str, Any]]:
+    """Returns block and unblock actions for one client session."""
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT timestamp, action, changed_by
+            FROM session_access_events
+            WHERE session_id = ?
+            ORDER BY sequence DESC
+            """,
+            (session_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def get_session_interactions(
@@ -352,6 +542,8 @@ def log_interaction(
     model_name: Optional[str] = None,
     tenant_id: Optional[str] = None,
     user_id: Optional[str] = None,
+    client_label: Optional[str] = None,
+    client_id: Optional[str] = None,
 ) -> None:
     """Creates an interaction record and its initial audit event."""
     if risk_level not in RISK_LEVELS:
@@ -383,8 +575,8 @@ def log_interaction(
                 INSERT INTO interactions
                     (id, session_id, timestamp, prompt_excerpt, risk_level,
                      alert_reason, tool_name, tool_arguments, policy_action, outcome,
-                     model_name, tenant_id, user_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     model_name, tenant_id, user_id, client_label, client_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 interaction_id,
                 session_id,
@@ -399,6 +591,8 @@ def log_interaction(
                 model_name,
                 tenant_id,
                 user_id,
+                client_label[:128] if client_label else None,
+                client_id,
             ))
             conn.execute(
                 "INSERT INTO interaction_events "
@@ -484,6 +678,82 @@ def complete_interaction(
     )
 
 
+def update_interaction_risk(
+    interaction_id: str,
+    risk_level: str,
+    reason: str,
+    policy_action: str,
+    *,
+    source: str,
+) -> None:
+    """Merges a later scan result into an interaction using redacted audit data."""
+    if risk_level not in RISK_LEVELS:
+        raise ValueError(f"Unknown risk level: {risk_level}")
+    if policy_action not in POLICY_ACTIONS:
+        raise ValueError(f"Unknown policy action: {policy_action}")
+    if not source.strip():
+        raise ValueError("source must not be empty")
+    now = _utc_now()
+    details = {
+        "source": source,
+        "risk_level": risk_level,
+        "policy_action": policy_action,
+        "reason": mask_sensitive_data(reason),
+    }
+    with _connection() as conn:
+        cursor = conn.execute(
+            "UPDATE interactions SET risk_level = ?, alert_reason = ?, "
+            "policy_action = ? WHERE id = ?",
+            (
+                risk_level,
+                mask_sensitive_data(reason),
+                policy_action,
+                interaction_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError(f"Unknown interaction ID: {interaction_id}")
+        conn.execute(
+            "INSERT INTO interaction_events "
+            "(event_id, interaction_id, timestamp, event_type, details) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                uuid.uuid4().hex,
+                interaction_id,
+                now,
+                "risk_updated",
+                json.dumps(details, sort_keys=True),
+            ),
+        )
+    append_audit_record("interaction_risk_update", interaction_id, details)
+
+
+def log_interaction_event(
+    interaction_id: str,
+    event_type: str,
+    details: Mapping[str, Any],
+) -> None:
+    """Stores a redacted interaction event without persisting raw excerpts."""
+    if not event_type.strip():
+        raise ValueError("event_type must not be empty")
+    serialized_details = mask_sensitive_data(
+        json.dumps(details, sort_keys=True, default=str)
+    )
+    with _connection() as conn:
+        conn.execute(
+            "INSERT INTO interaction_events "
+            "(event_id, interaction_id, timestamp, event_type, details) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                uuid.uuid4().hex,
+                interaction_id,
+                _utc_now(),
+                event_type,
+                serialized_details,
+            ),
+        )
+
+
 def log_tool_event(
     interaction_id: str,
     session_id: str,
@@ -500,7 +770,7 @@ def log_tool_event(
     """Persists a redacted tool execution result or authorization decision."""
     if authorization not in ("authorized", "blocked"):
         raise ValueError(f"Unknown tool authorization outcome: {authorization}")
-    if outcome not in ("completed", "blocked", "failed"):
+    if outcome not in ("completed", "blocked", "failed", "requested"):
         raise ValueError(f"Unknown tool execution outcome: {outcome}")
     with _connection() as conn:
         conn.execute("""
@@ -602,6 +872,85 @@ def get_risk_policy() -> Dict[str, str]:
     return policy
 
 
+def get_detector_settings() -> DetectorSettings:
+    """Returns the persisted heuristic detector settings or their defaults."""
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'detector_settings'"
+        ).fetchone()
+    if row is None:
+        return DEFAULT_DETECTOR_SETTINGS
+    try:
+        values = json.loads(row["value"])
+        if not isinstance(values, dict):
+            raise ValueError("Detector settings must be a JSON object")
+        settings = DetectorSettings(**values)
+        return validate_detector_settings(settings)
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ValueError("Persisted detector settings are invalid") from error
+
+
+def save_detector_settings(
+    settings: DetectorSettings,
+    changed_by: str = "dashboard operator",
+) -> None:
+    """Validates and persists detector settings with an auditable change record."""
+    validate_detector_settings(settings)
+    previous_settings = get_detector_settings()
+    if settings == previous_settings:
+        return
+
+    safe_changed_by = mask_sensitive_data(
+        changed_by.strip() or "dashboard operator"
+    )
+    previous_values = asdict(previous_settings)
+    new_values = asdict(settings)
+    with _connection() as conn:
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('detector_settings', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (json.dumps(new_values, sort_keys=True),),
+        )
+        conn.execute(
+            "INSERT INTO detector_settings_events "
+            "(event_id, timestamp, changed_by, previous_settings, new_settings) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                uuid.uuid4().hex,
+                _utc_now(),
+                safe_changed_by,
+                json.dumps(previous_values, sort_keys=True),
+                json.dumps(new_values, sort_keys=True),
+            ),
+        )
+    append_audit_record(
+        "detector_settings_change",
+        "detector_settings",
+        {
+            "changed_by": safe_changed_by,
+            "previous_settings": previous_values,
+            "new_settings": new_values,
+        },
+    )
+
+
+def get_detector_settings_history(limit: int = 100) -> list[Dict[str, Any]]:
+    """Returns recent detector-tuning changes for administrator review."""
+    if limit < 1:
+        raise ValueError("limit must be positive")
+    with _connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT timestamp, changed_by, previous_settings, new_settings
+            FROM detector_settings_events
+            ORDER BY timestamp DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def save_risk_policy(
     policy: Mapping[str, str], changed_by: str = "dashboard operator"
 ) -> None:
@@ -676,7 +1025,16 @@ def get_session_summaries() -> list[Dict[str, Any]]:
                    SUM(CASE WHEN i.risk_level = 'High' THEN 1 ELSE 0 END) AS high_count,
                    SUM(CASE WHEN i.policy_action = 'block' THEN 1 ELSE 0 END) AS blocked_count,
                    (SELECT COUNT(*) FROM tool_events AS te
-                    WHERE te.session_id = s.session_id) AS tool_event_count
+                    WHERE te.session_id = s.session_id) AS tool_event_count,
+                   (SELECT action FROM session_access_events AS sae
+                    WHERE sae.session_id = s.session_id
+                    ORDER BY sae.sequence DESC LIMIT 1) AS access_action,
+                   (SELECT timestamp FROM session_access_events AS sae
+                    WHERE sae.session_id = s.session_id
+                    ORDER BY sae.sequence DESC LIMIT 1) AS access_changed_at,
+                   (SELECT changed_by FROM session_access_events AS sae
+                    WHERE sae.session_id = s.session_id
+                    ORDER BY sae.sequence DESC LIMIT 1) AS access_changed_by
             FROM sessions AS s
             LEFT JOIN interactions AS i ON i.session_id = s.session_id
             GROUP BY s.session_id
@@ -698,6 +1056,36 @@ def get_interaction_events(interaction_id: str) -> list[Dict[str, Any]]:
             (interaction_id,),
         )
         return [dict(row) for row in rows]
+
+
+def get_interaction_details(interaction_id: str) -> Dict[str, Any]:
+    """Returns one interaction and its provider/tool/event telemetry."""
+    with _connection() as conn:
+        interaction = conn.execute(
+            "SELECT * FROM interactions WHERE id = ?",
+            (interaction_id,),
+        ).fetchone()
+        if interaction is None:
+            raise ValueError(f"Unknown interaction ID: {interaction_id}")
+        tool_events = conn.execute(
+            "SELECT * FROM tool_events WHERE interaction_id = ? ORDER BY timestamp",
+            (interaction_id,),
+        ).fetchall()
+        model_events = conn.execute(
+            "SELECT * FROM model_events WHERE interaction_id = ? ORDER BY timestamp",
+            (interaction_id,),
+        ).fetchall()
+        interaction_events = conn.execute(
+            "SELECT timestamp, event_type, details FROM interaction_events "
+            "WHERE interaction_id = ? ORDER BY timestamp",
+            (interaction_id,),
+        ).fetchall()
+    return {
+        "interaction": dict(interaction),
+        "tool_events": [dict(row) for row in tool_events],
+        "model_events": [dict(row) for row in model_events],
+        "events": [dict(row) for row in interaction_events],
+    }
 
 
 def log_conversation_turn(
@@ -723,6 +1111,121 @@ def log_conversation_turn(
                 mask_sensitive_data(prompt_excerpt),
             ),
         )
+
+
+def touch_client(client_id: str, label: str, source_ip: Optional[str], app: str) -> bool:
+    """Records that a client was seen and returns whether it is blocked."""
+    now = _utc_now()
+    with _connection() as conn:
+        conn.execute(
+            """
+            INSERT INTO clients (client_id, label, source_ip, app, first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(client_id) DO UPDATE SET last_seen = excluded.last_seen,
+                label = excluded.label
+            """,
+            (client_id, label[:128], source_ip, app[:64], now, now),
+        )
+        row = conn.execute(
+            "SELECT blocked FROM clients WHERE client_id = ?", (client_id,)
+        ).fetchone()
+    return bool(row["blocked"])
+
+
+def set_client_blocked(client_id: str, blocked: bool, changed_by: str = "SOC console") -> None:
+    """Blocks or unblocks every request from a client, recorded in the audit chain."""
+    now = _utc_now()
+    actor = mask_sensitive_data(changed_by.strip() or "SOC console")[:120]
+    with _connection() as conn:
+        updated = conn.execute(
+            "UPDATE clients SET blocked = ?, blocked_changed_at = ?, blocked_changed_by = ? "
+            "WHERE client_id = ?",
+            (int(blocked), now, actor, client_id),
+        ).rowcount
+    if not updated:
+        raise ValueError(f"Unknown client: {client_id}")
+    append_audit_record(
+        "client_access",
+        client_id,
+        {"action": "blocked" if blocked else "unblocked", "changed_by": actor},
+    )
+
+
+def get_clients() -> list[Dict[str, Any]]:
+    """Per-client summaries for the SOC."""
+    with _connection() as conn:
+        rows = conn.execute("""
+            SELECT c.*,
+                   (SELECT COUNT(*) FROM sessions s WHERE s.client_id = c.client_id) AS session_count,
+                   (SELECT COUNT(*) FROM interactions i WHERE i.client_id = c.client_id) AS interaction_count,
+                   (SELECT COUNT(*) FROM interactions i WHERE i.client_id = c.client_id
+                        AND i.risk_level = 'High') AS high_count
+            FROM clients c
+            ORDER BY c.last_seen DESC
+        """)
+        return [dict(row) for row in rows]
+
+
+def assign_session_client(session_id: str, client_id: str) -> None:
+    with _connection() as conn:
+        conn.execute(
+            "UPDATE sessions SET client_id = COALESCE(client_id, ?) WHERE session_id = ?",
+            (client_id, session_id),
+        )
+
+
+def store_chain_links(
+    client_id: str, session_id: str, links: list[tuple[int, str, str]]
+) -> None:
+    """Stores (position, role, link_hash) links of a conversation hash chain."""
+    if not links:
+        return
+    now = _utc_now()
+    with _connection() as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO conversation_chain "
+            "(link_hash, client_id, session_id, position, role, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [(h, client_id, session_id, pos, role, now) for pos, role, h in links],
+        )
+
+
+def find_chain_links(client_id: str, hashes: list[str]) -> Dict[str, str]:
+    """Maps the given link hashes that this client's chain already holds to session IDs."""
+    if not hashes:
+        return {}
+    found: Dict[str, str] = {}
+    with _connection() as conn:
+        for start in range(0, len(hashes), 500):
+            chunk = hashes[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in conn.execute(
+                f"SELECT link_hash, session_id FROM conversation_chain "
+                f"WHERE client_id = ? AND link_hash IN ({placeholders})",
+                (client_id, *chunk),
+            ):
+                found[row["link_hash"]] = row["session_id"]
+    return found
+
+
+def link_conversation(fingerprint: str, session_id: str) -> None:
+    """Associates a conversation-state fingerprint with a monitored session."""
+    with _connection() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO conversation_links "
+            "(fingerprint, session_id, linked_at) VALUES (?, ?, ?)",
+            (fingerprint, session_id, _utc_now()),
+        )
+
+
+def find_conversation_session(fingerprint: str) -> Optional[str]:
+    """Returns the session previously linked to a conversation fingerprint."""
+    with _connection() as conn:
+        row = conn.execute(
+            "SELECT session_id FROM conversation_links WHERE fingerprint = ?",
+            (fingerprint,),
+        ).fetchone()
+    return str(row["session_id"]) if row else None
 
 
 def get_conversation_history(session_id: str, limit: int = 10) -> list[str]:

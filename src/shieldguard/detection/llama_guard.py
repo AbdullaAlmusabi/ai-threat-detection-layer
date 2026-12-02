@@ -36,12 +36,14 @@ def guard_model_name() -> str:
 def parse_guard_output(output: str) -> GuardResult:
     normalized = output.strip()
     first_line = normalized.splitlines()[0].strip().casefold() if normalized else ""
+    # Llama Guard 3 hazard categories are S1-S14 (S14 = code interpreter abuse).
     categories = tuple(
         sorted(
             {
                 category.upper()
-                for category in re.findall(r"\bS(?:1[0-3]|[1-9])\b", normalized, re.I)
-            }
+                for category in re.findall(r"\bS(?:1[0-4]|[1-9])\b", normalized, re.I)
+            },
+            key=lambda code: int(code[1:]),
         )
     )
     if first_line not in {"safe", "unsafe"}:

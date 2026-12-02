@@ -8,4 +8,4 @@ if ($LASTEXITCODE -ne 0) {
     throw "docker compose down failed with exit code $LASTEXITCODE."
 }
 
-Write-Host "Demo services stopped. Model and telemetry volumes were preserved."
+Write-Host "Project services stopped. Model and telemetry volumes were preserved."

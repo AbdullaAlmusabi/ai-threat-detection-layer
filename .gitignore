@@ -218,3 +218,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+.streamlit.pid
+.ollama.pid
+
+# ShieldGuard runtime state and benchmark outputs
+var/
+benchmarks/runs/
+.venvs/
+benchmarks/garak/reports/

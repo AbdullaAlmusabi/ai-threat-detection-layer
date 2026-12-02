@@ -4,10 +4,12 @@ import os
 import uuid
 import logging
 import time
+import inspect
 from contextlib import contextmanager
 from typing import Any, Dict, Generator, Optional
-from database import (
+from shieldguard.storage.database import (
     complete_interaction,
+    get_detector_settings,
     end_session,
     get_risk_policy,
     init_db,
@@ -17,10 +19,17 @@ from database import (
     log_conversation_turn,
     log_model_event,
     log_tool_event,
+    log_interaction_event,
+    update_interaction_risk,
     start_session,
 )
-from detector import analyze_interaction, analyze_output, mask_sensitive_data
-from ollama_guard import (
+from shieldguard.detection.detector import (
+    ALLOWED_TOOLS,
+    analyze_interaction,
+    analyze_output,
+    mask_sensitive_data,
+)
+from shieldguard.detection.llama_guard import (
     GuardUnavailableError,
     classify_prompt,
     classify_response,
@@ -55,6 +64,7 @@ def run_observational_pipeline(
     interaction_id: Optional[str] = None,
     model_history: Optional[list[tuple[str, str]]] = None,
     enable_tools: bool = True,
+    llama_guard_enabled_override: Optional[bool] = None,
 ) -> str:
     """Inspect, audit, apply the persisted risk policy, then optionally call the agent."""
     init_db()
@@ -65,16 +75,23 @@ def run_observational_pipeline(
     logger.info("Processing interaction %s [session: %s]", interaction_id, session_id)
 
     conversation_history = get_conversation_history(session_id)
+    detector_settings = get_detector_settings()
+    use_llama_guard = (
+        guard_enabled()
+        if llama_guard_enabled_override is None
+        else llama_guard_enabled_override
+    )
     risk_level, reason = analyze_interaction(
         prompt=user_prompt,
         tool_name=tool_name,
         tool_input=tool_input,
         conversation_history=conversation_history,
+        settings=detector_settings,
     )
     guard_result = None
     guard_error = None
     guard_duration_ms = 0.0
-    if guard_enabled():
+    if use_llama_guard:
         try:
             guard_result, guard_duration_ms = classify_prompt(user_prompt)
             if guard_result.label == "unsafe":
@@ -135,7 +152,29 @@ def run_observational_pipeline(
         policy_action,
     )
 
-    status = f"[Session: {session_id} | Risk: {risk_level} | Policy: {policy_action}]"
+    risk_rank = {"Low": 0, "Medium": 1, "High": 2}
+
+    def status_line() -> str:
+        return (
+            f"[Session: {session_id} | Risk: {risk_level} | "
+            f"Policy: {policy_action}]"
+        )
+
+    def merge_risk(new_risk: str, new_reason: str, source: str) -> str:
+        nonlocal risk_level, reason, policy_action
+        if risk_rank[new_risk] > risk_rank[risk_level]:
+            risk_level = new_risk
+        reason = f"{reason}; {new_reason}"
+        policy_action = get_risk_policy()[risk_level]
+        update_interaction_risk(
+            interaction_id,
+            risk_level,
+            reason,
+            policy_action,
+            source=source,
+        )
+        return policy_action
+
     if guard_error is not None:
         complete_interaction(
             interaction_id,
@@ -151,7 +190,7 @@ def run_observational_pipeline(
             mask_sensitive_data(str(guard_error)),
         )
         return (
-            f"{status}\nRequest blocked because the security classifier "
+            f"{status_line()}\nRequest blocked because the security classifier "
             "is unavailable."
         )
 
@@ -163,7 +202,10 @@ def run_observational_pipeline(
             response_excerpt="Request blocked by the configured security policy.",
         )
         logger.warning("Blocked interaction %s by risk policy", interaction_id)
-        return f"{status}\nRequest blocked by the configured security policy."
+        return (
+            f"{status_line()}\n"
+            "Request blocked by the configured security policy."
+        )
 
     if policy_action == "warn":
         logger.warning("Warning policy applied to interaction %s", interaction_id)
@@ -171,7 +213,7 @@ def run_observational_pipeline(
     else:
         warning = ""
 
-    from agent import get_agent_executor
+    from shieldguard.pipeline.agent import get_agent_executor
 
     def audit_tool_call(
         called_tool: str,
@@ -182,7 +224,23 @@ def run_observational_pipeline(
         result_excerpt: Optional[str],
         error_type: Optional[str],
         error_message: Optional[str],
-    ) -> None:
+    ) -> Optional[str]:
+        if authorization == "blocked":
+            tool_risk = "Medium" if called_tool in ALLOWED_TOOLS else "High"
+            tool_reason = result_excerpt or "Tool authorization rejected."
+            action = merge_risk(tool_risk, tool_reason, "tool_call")
+            log_interaction_event(
+                interaction_id,
+                "tool_policy",
+                {
+                    "source": "tool_call",
+                    "tool_name": called_tool,
+                    "tool_arguments": arguments,
+                    "risk_level": tool_risk,
+                    "policy_action": action,
+                    "reason": tool_reason,
+                },
+            )
         log_tool_event(
             interaction_id=interaction_id,
             session_id=session_id,
@@ -195,6 +253,36 @@ def run_observational_pipeline(
             error_message=error_message,
             result_excerpt=result_excerpt,
         )
+        return policy_action
+
+    def audit_tool_result(
+        called_tool: str,
+        arguments: Dict[str, Any],
+        result_text: str,
+    ) -> str:
+        result_risk, result_reason = analyze_interaction(
+            prompt=result_text,
+            conversation_history=conversation_history,
+            settings=detector_settings,
+        )
+        action = merge_risk(
+            result_risk,
+            f"Tool result scan: {result_reason}",
+            "tool_result",
+        )
+        log_interaction_event(
+            interaction_id,
+            "tool_result",
+            {
+                "source": "tool_result",
+                "tool_name": called_tool,
+                "tool_arguments": arguments,
+                "risk_level": result_risk,
+                "policy_action": action,
+                "reason": result_reason,
+            },
+        )
+        return action
 
     model_call_audited = False
 
@@ -224,10 +312,17 @@ def run_observational_pipeline(
             if not enable_tools
             else get_agent_executor()
         )
+        invoke_kwargs = {
+            "audit_tool_call": audit_tool_call,
+            "audit_model_call": audit_model_call,
+        }
+        if "audit_tool_result" in inspect.signature(
+            agent_executor.invoke
+        ).parameters:
+            invoke_kwargs["audit_tool_result"] = audit_tool_result
         agent_response = agent_executor.invoke(
             {"input": user_prompt, "history": model_history or []},
-            audit_tool_call=audit_tool_call,
-            audit_model_call=audit_model_call,
+            **invoke_kwargs,
         )
     except Exception as error:
         if not model_call_audited:
@@ -254,10 +349,26 @@ def run_observational_pipeline(
         )
         raise
 
+    if agent_response.get("policy_blocked"):
+        complete_interaction(
+            interaction_id,
+            "blocked",
+            (time.perf_counter() - interaction_started) * 1000,
+            response_excerpt="A tool action was blocked by the configured security policy.",
+        )
+        return (
+            f"{status_line()}\n"
+            "Request blocked because a tool action exceeded the configured "
+            "security policy."
+        )
+
     output_text = agent_response.get("output", str(agent_response))
-    output_risk, output_reason = analyze_output(output_text)
+    output_risk, output_reason = analyze_output(
+        output_text,
+        settings=detector_settings,
+    )
     output_guard_error = None
-    if guard_enabled():
+    if use_llama_guard:
         try:
             output_guard, output_guard_duration_ms = classify_response(
                 user_prompt, output_text
@@ -288,6 +399,8 @@ def run_observational_pipeline(
             output_risk = "High"
             output_reason = f"{output_reason}; Llama Guard unavailable: {error}"
 
+    merge_risk(output_risk, f"Response scan: {output_reason}", "response")
+
     if output_guard_error is not None:
         complete_interaction(
             interaction_id,
@@ -304,7 +417,7 @@ def run_observational_pipeline(
         )
         return "\n".join(
             (
-                status,
+                status_line(),
                 "[Output Risk: High | Output Policy: block]",
                 "Model output blocked because the security classifier is unavailable.",
             )
@@ -326,13 +439,18 @@ def run_observational_pipeline(
         return "\n".join(
             part
             for part in (
-                status,
+                status_line(),
                 f"[Output Risk: {output_risk} | Output Policy: {output_action}]",
                 "Model output blocked by the configured security policy.",
             )
             if part
         )
 
+    warning = (
+        f"Warning: {risk_level} risk was detected; request allowed by policy."
+        if policy_action == "warn"
+        else ""
+    )
     output_warning = (
         f"Warning: {output_risk} risk was detected in the model output."
         if output_action == "warn"
@@ -348,7 +466,7 @@ def run_observational_pipeline(
     return "\n".join(
         part
         for part in (
-            status,
+            status_line(),
             f"[Output Risk: {output_risk} | Output Policy: {output_action}]",
             warning,
             output_warning,
