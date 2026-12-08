@@ -37,7 +37,10 @@ class GuardedApiTests(unittest.TestCase):
         self.guard_enabled_patch.start()
         self.addCleanup(self.guard_enabled_patch.stop)
         database.init_db()
-        self.client_context = TestClient(api.app)
+        api.app.dependency_overrides[api.require_gateway_admin] = lambda: {
+            "display_name": "Local development administrator", "is_admin": True}
+        self.addCleanup(api.app.dependency_overrides.clear)
+        self.client_context = TestClient(api.app, base_url="http://127.0.0.1:11434")
         self.client = self.client_context.__enter__()
         self.addCleanup(self.client_context.__exit__, None, None, None)
 
@@ -114,7 +117,14 @@ class GuardedApiTests(unittest.TestCase):
             422,
         )
 
+    def test_gateway_admin_routes_are_refused_in_local_mode(self) -> None:
+        api.app.dependency_overrides.clear()
+        for method, path in (("GET", "/admin/detection-settings"), ("PUT", "/admin/detection-settings"),
+                             ("GET", "/admin/detection-settings/history")):
+            self.assertEqual(self.client.request(method, path, json={}).status_code, 403)
+
     def test_detector_settings_api_requires_admin_in_oidc_mode(self) -> None:
+        api.app.dependency_overrides.clear()
         with patch("shieldguard.gateway.auth.auth_mode", return_value="oidc"):
             response = self.client.get("/admin/detection-settings")
         self.assertEqual(response.status_code, 401)
@@ -146,7 +156,7 @@ class GuardedApiTests(unittest.TestCase):
             "shieldguard.gateway.auth.oauth.create_client", return_value=oidc_client
         ):
             callback = self.client.get("/auth/callback", follow_redirects=False)
-            session = self.client.get("https://testserver/auth/session")
+            session = self.client.get("https://127.0.0.1:11434/auth/session")
 
         self.assertEqual(callback.status_code, 307)
         self.assertEqual(callback.headers["location"], "https://soc.example.test")

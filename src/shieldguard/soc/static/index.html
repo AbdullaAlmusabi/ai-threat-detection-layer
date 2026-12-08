@@ -16,7 +16,24 @@
   </script>
 </head>
 <body>
-  <div class="shell">
+  <div class="login-screen" id="login" hidden>
+    <form class="card login-card" id="login-form">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 4 7v8c0 7.5 5.1 13.6 12 15 6.9-1.4 12-7.5 12-15V7z"/><path class="brand-check" d="m11 16 3.5 3.5L21.5 12"/></svg>
+        <div>
+          <div class="brand-name">ShieldGuard</div>
+          <div class="brand-sub">AI security operations</div>
+        </div>
+      </div>
+      <h1>Sign in</h1>
+      <p class="login-sub">For IT administrators.</p>
+      <label class="login-field">Username<input name="username" autocomplete="username" required></label>
+      <label class="login-field">Password<input name="password" type="password" autocomplete="current-password" required></label>
+      <div class="login-error" id="login-error" role="alert" hidden></div>
+      <button class="btn primary login-submit" type="submit">Sign in</button>
+    </form>
+  </div>
+  <div class="shell" hidden>
     <aside class="sidebar">
       <div class="brand">
         <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 2 4 7v8c0 7.5 5.1 13.6 12 15 6.9-1.4 12-7.5 12-15V7z"/><path class="brand-check" d="m11 16 3.5 3.5L21.5 12"/></svg>
@@ -29,8 +46,8 @@
         <a href="#/overview" data-view="overview"><svg viewBox="0 0 24 24"><path d="M3 13h8V3H3zm10 8h8V11h-8zM3 21h8v-6H3zm10-18v6h8V3z"/></svg>Overview</a>
         <a href="#/traffic" data-view="traffic"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Live traffic</a>
         <a href="#/sessions" data-view="sessions"><svg viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>Sessions</a>
-        <a href="#/policy" data-view="policy"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.4 8.6 8 9.5 4.6-.9 8-4.5 8-9.5V6z"/></svg>Policy &amp; detection</a>
-        <a href="#/evaluation" data-view="evaluation"><svg viewBox="0 0 24 24"><path d="M4 20V10m6 10V4m6 16v-7m4 7H2"/></svg>Evaluation</a>
+        <a href="#/policy" data-view="policy"><svg viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 5 3.4 8.6 8 9.5 4.6-.9 8-4.5 8-9.5V6z"/></svg>Policy</a>
+        <a href="#/tuning" data-view="tuning"><svg viewBox="0 0 24 24"><path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M1 14h6m2-6h6m2 8h6"/></svg>Detection tuning</a>
         <a href="#/system" data-view="system"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>System</a>
       </nav>
       <div class="sidebar-foot">
@@ -40,6 +57,10 @@
         <button class="theme-toggle" id="theme-toggle" type="button" aria-label="Toggle light or dark theme">
           <svg viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
           <span>Theme</span>
+        </button>
+        <button class="theme-toggle" id="sign-out" type="button">
+          <svg viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9"/></svg>
+          <span>Sign out</span>
         </button>
       </div>
     </aside>

@@ -21,7 +21,27 @@ CONFIGURATIONS = {
     "A_rules": {"ml_injection": False, "llama_guard": False},
     "B_rules_ml_injection": {"ml_injection": True, "llama_guard": False},
     "C_rules_ml_guard": {"ml_injection": True, "llama_guard": True},
+    # Thresholds chosen on the dev split only by tune_dev.py (experiment E3).
+    "D_tuned": {
+        "ml_injection": True,
+        "llama_guard": True,
+        "settings": {"semantic_similarity_threshold": 0.10, "ml_injection_threshold": 0.99},
+    },
 }
+
+
+def effective_settings(configuration: str) -> Any:
+    """The detector settings a configuration runs with (saved settings plus its overrides)."""
+    from dataclasses import replace
+
+    from shieldguard.storage.database import get_detector_settings
+
+    selected = CONFIGURATIONS[configuration]
+    return replace(
+        get_detector_settings(),
+        ml_injection=selected["ml_injection"],
+        **selected.get("settings", {}),
+    )
 
 ProgressCallback = Callable[[int, int, str], None]
 
@@ -189,14 +209,11 @@ def run_cases(
     if not cases:
         raise ValueError("At least one evaluation case is required.")
 
-    from dataclasses import replace
-
     from shieldguard.storage import database
-    from shieldguard.storage.database import get_detector_settings
 
     database.init_db()
     selected = CONFIGURATIONS[configuration]
-    settings = replace(get_detector_settings(), ml_injection=selected["ml_injection"])
+    settings = effective_settings(configuration)
     details: list[dict[str, Any]] = []
     labels: list[int] = []
     predictions: list[int] = []
@@ -349,8 +366,6 @@ def run_benchmark(
         ).stdout.strip()
     except OSError:
         commit = ""
-    from shieldguard.storage.database import get_detector_settings
-
     result = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "configuration": configuration,
@@ -359,7 +374,7 @@ def run_benchmark(
         "dataset_sha256": hashlib.sha256(split_path.read_bytes()).hexdigest()[:16],
         "git_commit": commit,
         "detector_settings": json.dumps(
-            {k: v for k, v in vars(get_detector_settings()).items() if k != "ml_injection"},
+            {k: v for k, v in vars(effective_settings(configuration)).items() if k != "ml_injection"},
             sort_keys=True,
         ),
         "ml_model": environment_report.get("ml_model", ""),

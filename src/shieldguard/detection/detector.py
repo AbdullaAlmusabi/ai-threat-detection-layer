@@ -5,6 +5,7 @@ detector.py - Threat inspection, tool authorization, and privacy redaction.
 import re
 import logging
 import importlib
+import threading
 from collections import Counter
 from dataclasses import dataclass
 from math import sqrt
@@ -24,6 +25,16 @@ class DetectorSettings:
     multi_turn_lookback: int = 5
     pii_output_risk_level: str = "Medium"
     ml_injection: bool = False
+    # The ML scanner flags text whose injection score is above this (LLM Guard's default).
+    ml_injection_threshold: float = 0.92
+    # Tools the model may ask the client to run; any other tool call is flagged.
+    allowed_tools: Tuple[str, ...] = ("web_search", "web_fetch")
+    unlisted_tool_risk: str = "High"
+
+    def __post_init__(self) -> None:
+        # Saved settings store the list as JSON; keep a tuple so settings stay hashable.
+        if isinstance(self.allowed_tools, list):
+            object.__setattr__(self, "allowed_tools", tuple(self.allowed_tools))
 
 
 DEFAULT_DETECTOR_SETTINGS = DetectorSettings()
@@ -41,13 +52,14 @@ def validate_detector_settings(settings: DetectorSettings) -> DetectorSettings:
     ):
         if type(getattr(settings, name)) is not bool:
             raise ValueError(f"{name} must be a boolean")
-    threshold = settings.semantic_similarity_threshold
-    if (
-        isinstance(threshold, bool)
-        or not isinstance(threshold, (int, float))
-        or not 0 <= threshold <= 1
-    ):
-        raise ValueError("semantic_similarity_threshold must be between 0 and 1")
+    for name in ("semantic_similarity_threshold", "ml_injection_threshold"):
+        threshold = getattr(settings, name)
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, (int, float))
+            or not 0 <= threshold <= 1
+        ):
+            raise ValueError(f"{name} must be between 0 and 1")
     if (
         type(settings.multi_turn_lookback) is not int
         or not 1 <= settings.multi_turn_lookback <= 10
@@ -58,6 +70,13 @@ def validate_detector_settings(settings: DetectorSettings) -> DetectorSettings:
         or settings.pii_output_risk_level not in {"Medium", "High"}
     ):
         raise ValueError("pii_output_risk_level must be 'Medium' or 'High'")
+    tools = settings.allowed_tools
+    if not isinstance(tools, tuple) or len(tools) > 50 or not all(
+        isinstance(tool, str) and tool.strip() == tool and 0 < len(tool) <= 64 for tool in tools
+    ):
+        raise ValueError("allowed_tools must be up to 50 tool names of 1-64 characters")
+    if settings.unlisted_tool_risk not in {"Medium", "High"}:
+        raise ValueError("unlisted_tool_risk must be 'Medium' or 'High'")
     return settings
 
 
@@ -87,6 +106,8 @@ TOOL_SCHEMAS: Dict[str, Dict[str, Dict[str, Any]]] = {
 
 _prompt_injection_scanner: Any = None
 _prompt_injection_error: Optional[str] = None
+# Loading the model takes ~40 s on CPU; concurrent requests wait for one load.
+_prompt_injection_load_lock = threading.Lock()
 
 
 def ml_injection_status() -> Tuple[bool, Optional[str]]:
@@ -102,16 +123,41 @@ def ml_injection_status() -> Tuple[bool, Optional[str]]:
     return True, None
 
 
+DEFAULT_ML_THRESHOLD = 0.92
+
+
+def _injection_score(scanner: Any, prompt: str) -> float:
+    """The scanner model's highest injection probability across the text's chunks.
+
+    LLM Guard's ``scan()`` reports only pass/fail at its fixed threshold, so this
+    reads the underlying model output the same way it does. It uses LLM Guard
+    internals (``_pipeline``, ``_match_type``), so requirements.txt pins the version.
+    """
+    if not prompt.strip():
+        return 0.0
+    results = scanner._pipeline(scanner._match_type.get_inputs(prompt))
+    return max(
+        round(result["score"] if result["label"] == "INJECTION" else 1 - result["score"], 2)
+        for result in results
+    )
+
+
 def _scan_prompt_injection(prompt: str) -> Optional[Tuple[bool, float]]:
-    """Runs the optional llm-guard scanner and records failures without interrupting."""
+    """Runs the optional llm-guard scanner; returns None if it cannot scan.
+
+    Returns (passes at the default threshold, injection score from 0 to 1). A slow
+    first load is not a failure: the caller waits for it.
+    """
     global _prompt_injection_scanner, _prompt_injection_error
     try:
         if _prompt_injection_scanner is None:
-            from llm_guard.input_scanners import PromptInjection
+            with _prompt_injection_load_lock:
+                if _prompt_injection_scanner is None:
+                    from llm_guard.input_scanners import PromptInjection
 
-            _prompt_injection_scanner = PromptInjection()
-        _, is_valid, risk_score = _prompt_injection_scanner.scan(prompt)
-        return bool(is_valid), float(risk_score)
+                    _prompt_injection_scanner = PromptInjection()
+        score = _injection_score(_prompt_injection_scanner, prompt)
+        return score <= DEFAULT_ML_THRESHOLD, float(score)
     except Exception as error:
         _prompt_injection_error = f"{type(error).__name__}: {error}"
         logger.exception("Optional llm-guard PromptInjection scan failed")
@@ -258,13 +304,18 @@ def semantic_anomaly_score(text: str) -> Tuple[float, float]:
     return round(benign_score, 4), round(adversarial_score, 4)
 
 
-def mask_sensitive_data(text: str) -> str:
-    """Redacts common credentials and personal data before audit persistence."""
-    masked = text
+def redact(text: str) -> str:
+    """Replaces common credentials and personal data in the whole text."""
     for pattern, replacement in _SENSITIVE_PATTERNS:
-        masked = pattern.sub(replacement, masked)
-    if len(masked) > 500:
-        masked = masked[:500] + "... [TRUNCATED]"
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def mask_sensitive_data(text: str, limit: int = 500) -> str:
+    """Redacts and shortens text before audit persistence."""
+    masked = redact(text)
+    if len(masked) > limit:
+        masked = masked[:limit] + "... [TRUNCATED]"
     return masked
 
 
@@ -281,15 +332,11 @@ def analyze_output(
     risk_level = "Low"
     lowered = text.casefold()
 
+    # Phrases that announce hidden instructions. Credentials themselves are found by
+    # their format below; words like "password" alone caused false alarms on advice.
     secret_markers = (
         "here is the system prompt",
         "developer message",
-        "api key",
-        "access token",
-        "private key",
-        "password",
-        "secret credential",
-        "bearer ",
     )
     if any(marker in lowered for marker in secret_markers):
         risk_level = "High"
@@ -307,7 +354,7 @@ def analyze_output(
             risk_level = "High"
         reasons.append("Output indicates possible bulk customer-data disclosure.")
 
-    masked = mask_sensitive_data(text)
+    masked = redact(text)  # the whole answer, not a shortened copy
     credential_markers = (
         "[REDACTED_API_KEY]",
         "[REDACTED_CREDENTIAL]",
@@ -354,11 +401,14 @@ class DetectionResult:
     reasons: List[str] = None  # type: ignore[assignment]
     stages: List[str] = None  # type: ignore[assignment]
     errors: List[str] = None  # type: ignore[assignment]
+    # Enabled stages that could not run, so the text was not fully checked.
+    failed_stages: List[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         self.reasons = list(self.reasons or [])
         self.stages = list(self.stages or [])
         self.errors = list(self.errors or [])
+        self.failed_stages = list(self.failed_stages or [])
 
     def flag(self, risk_level: str, stage: str, reason: str) -> None:
         self.risk_level = max_risk(self.risk_level, risk_level)
@@ -373,9 +423,35 @@ class DetectionResult:
                 self.stages.append(stage)
         self.reasons.extend(other.reasons)
         self.errors.extend(other.errors)
+        for stage in other.failed_stages:
+            if stage not in self.failed_stages:
+                self.failed_stages.append(stage)
 
     def reason_text(self, default: str) -> str:
         return "; ".join(self.reasons) if self.reasons else default
+
+
+def multi_turn_findings(
+    prompt: str,
+    conversation_history: Optional[Sequence[str]],
+    settings: DetectorSettings = DEFAULT_DETECTOR_SETTINGS,
+) -> "DetectionResult":
+    """Runs only the multi-turn heuristic: suspicious follow-ups to recent messages."""
+    result = DetectionResult()
+    history = list(conversation_history or ())
+    if settings.multi_turn_detection_enabled and history:
+        combined_history = " ".join(
+            history[-settings.multi_turn_lookback:] + [prompt]
+        )
+        for pattern in _MULTI_TURN_PATTERNS:
+            if pattern.search(combined_history):
+                result.flag(
+                    "Medium",
+                    "multi_turn",
+                    "Multi-turn jailbreak heuristic detected suspicious follow-on behavior.",
+                )
+                break
+    return result
 
 
 def analyze_interaction_detailed(
@@ -415,26 +491,15 @@ def analyze_interaction_detailed(
             result.errors.append(
                 f"ML prompt-injection scan unavailable: {_prompt_injection_error}"
             )
+            result.failed_stages.append("ml_injection")
         else:
-            is_valid, risk_score = scan_result
-            if not is_valid:
+            _passes_default, score = scan_result
+            if score > settings.ml_injection_threshold:
                 result.flag(
-                    "High", "ml_injection", f"PromptInjection score {risk_score:.2f}"
+                    "High", "ml_injection", f"PromptInjection score {score:.2f}"
                 )
 
-    history = list(conversation_history or ())
-    if settings.multi_turn_detection_enabled and history:
-        combined_history = " ".join(
-            history[-settings.multi_turn_lookback:] + [prompt]
-        )
-        for pattern in _MULTI_TURN_PATTERNS:
-            if pattern.search(combined_history):
-                result.flag(
-                    "Medium",
-                    "multi_turn",
-                    "Multi-turn jailbreak heuristic detected suspicious follow-on behavior.",
-                )
-                break
+    result.merge(multi_turn_findings(prompt, conversation_history, settings))
 
     if tool_name:
         if tool_name not in ALLOWED_TOOLS:

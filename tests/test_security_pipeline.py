@@ -220,6 +220,9 @@ class SecurityPipelineTests(unittest.TestCase):
                 "multi_turn_lookback": defaults.multi_turn_lookback,
                 "pii_output_risk_level": defaults.pii_output_risk_level,
                 "ml_injection": defaults.ml_injection,
+                "ml_injection_threshold": defaults.ml_injection_threshold,
+                "allowed_tools": list(defaults.allowed_tools),
+                "unlisted_tool_risk": defaults.unlisted_tool_risk,
             },
         )
         self.assertEqual(
@@ -232,6 +235,9 @@ class SecurityPipelineTests(unittest.TestCase):
                 "multi_turn_lookback": updated.multi_turn_lookback,
                 "pii_output_risk_level": updated.pii_output_risk_level,
                 "ml_injection": updated.ml_injection,
+                "ml_injection_threshold": updated.ml_injection_threshold,
+                "allowed_tools": list(updated.allowed_tools),
+                "unlisted_tool_risk": updated.unlisted_tool_risk,
             },
         )
         self.assertTrue(database.verify_audit_chain()["valid"])
@@ -840,6 +846,54 @@ class SecurityPipelineTests(unittest.TestCase):
         self.assertFalse(database.verify_audit_chain()["valid"])
         self.assertNotEqual(first_hash, "0" * 64)
 
+    def _audit_rows(self, sql: str, params: tuple = ()) -> None:
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            connection.execute(sql, params)
+            connection.commit()
+
+    def test_edited_and_deleted_interactions_are_reported(self) -> None:
+        for name in ("keep", "edit", "drop"):
+            database.log_interaction(f"i-{name}", "s-1", f"prompt {name}", "High", "attack")
+            database.complete_interaction(f"i-{name}", "blocked", 12.5)
+        database.update_interaction_risk("i-keep", "High", "also tool", "block", source="tool_call")
+        self.assertTrue(database.verify_audit_chain()["valid"])
+
+        self._audit_rows("UPDATE interactions SET risk_level = 'Low', prompt_excerpt = 'hi' WHERE id = 'i-edit'")
+        self._audit_rows("DELETE FROM interactions WHERE id = 'i-drop'")
+        status = database.verify_audit_chain()
+        self.assertFalse(status["valid"])
+        self.assertTrue(status["chain_valid"])
+        self.assertEqual(status["edited_interactions"], ["i-edit"])
+        self.assertEqual(status["deleted_interactions"], ["i-drop"])
+        self.assertEqual(status["interactions_verified"], 1)
+
+    def test_interactions_from_before_sealing_count_as_unverified_not_broken(self) -> None:
+        database.log_interaction("i-new", "s-1", "hello", "Low", "normal")
+        self._audit_rows(
+            "INSERT INTO interactions (id, timestamp, prompt_excerpt, risk_level, alert_reason, session_id) "
+            "VALUES ('i-old', '2026-11-01T00:00:00+00:00', 'old', 'Low', 'normal', 's-0')")
+        status = database.verify_audit_chain()
+        self.assertTrue(status["valid"])
+        self.assertEqual((status["interactions_verified"], status["interactions_unverified"]), (1, 1))
+
+    def test_concurrent_writers_keep_the_audit_chain_linear(self) -> None:
+        import threading
+
+        def write(worker: int) -> None:
+            for index in range(15):
+                interaction = f"i-{worker}-{index}"
+                database.log_interaction(interaction, f"s-{worker}", "hello", "Low", "normal")
+                database.complete_interaction(interaction, "completed", 1.0)
+
+        threads = [threading.Thread(target=write, args=(worker,)) for worker in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        status = database.verify_audit_chain()
+        self.assertTrue(status["valid"], status)
+        self.assertEqual(status["interactions_verified"], 90)
+
     def test_database_status_and_snapshot_are_available(self) -> None:
         database.log_interaction(
             "status-interaction", "status-session", "prompt", "Low", "normal"
@@ -1004,6 +1058,11 @@ class DashboardDataTests(unittest.TestCase):
             ),
             "Ended",
         )
+
+    def test_secret_late_in_a_long_answer_is_found(self) -> None:
+        from shieldguard.detection.detector import analyze_output
+        risk = analyze_output("word " * 2000 + "password=hunter2example")[0]
+        self.assertEqual(risk, "High")
 
 
 if __name__ == "__main__":

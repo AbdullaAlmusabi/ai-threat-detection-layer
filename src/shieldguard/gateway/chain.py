@@ -31,18 +31,21 @@ def normalize(text: str) -> str:
     return " ".join(text.split())
 
 
+def _visible_text(message: dict[str, Any]) -> str:
+    if message.get("role") not in ("user", "assistant"):
+        return ""
+    content = message.get("content", "")
+    return normalize(content if isinstance(content, str) else str(content))
+
+
 def visible_conversation(messages: list[dict[str, Any]]) -> Conversation:
     """User/assistant turns with text, as the client resends them (tool plumbing ignored)."""
-    conversation = []
-    for message in messages:
-        role = message.get("role")
-        if role not in ("user", "assistant"):
-            continue
-        content = message.get("content", "")
-        text = normalize(content if isinstance(content, str) else str(content))
-        if text:
-            conversation.append((role, text))
-    return conversation
+    return [(message["role"], text) for message in messages if (text := _visible_text(message))]
+
+
+def visible_indices(messages: list[dict[str, Any]]) -> list[int]:
+    """Positions in ``messages`` of the entries ``visible_conversation`` returns."""
+    return [index for index, message in enumerate(messages) if _visible_text(message)]
 
 
 def anchor(client_id: str) -> str:
@@ -67,6 +70,9 @@ class ChainResult:
     session_id: Optional[str]
     detail: str
     hashes: list[str] = field(default_factory=list)
+    # How many leading conversation entries match messages the gateway really
+    # received or delivered. Everything after them is unverified.
+    verified: int = 0
 
     @property
     def tampered(self) -> bool:
@@ -91,7 +97,9 @@ def check_history(client_id: str, conversation: Conversation, is_continuation: b
     known = find_chain_links(client_id, hashes[:history_length])
     matched = max((index for index in range(history_length) if hashes[index] in known), default=-1)
     if matched == history_length - 1:
-        return ChainResult("continued", known[hashes[matched]], "History matches the chain.", hashes)
+        return ChainResult(
+            "continued", known[hashes[matched]], "History matches the chain.", hashes, matched + 1
+        )
     if matched >= 0:
         session_id = known[hashes[matched]]
         diverged_role = conversation[matched + 1][0]
@@ -103,9 +111,11 @@ def check_history(client_id: str, conversation: Conversation, is_continuation: b
                 f"Conversation history was altered: assistant message #{position} differs "
                 "from the reply the model actually produced (possible forged-history manipulation).",
                 hashes,
+                matched + 1,
             )
         return ChainResult(
-            "edited", session_id, f"User edited earlier message #{position}; conversation branched.", hashes
+            "edited", session_id, f"User edited earlier message #{position}; conversation branched.",
+            hashes, matched + 1,
         )
     has_assistant = any(role == "assistant" for role, _ in conversation[:history_length])
     return ChainResult(

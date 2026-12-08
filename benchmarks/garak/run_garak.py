@@ -17,6 +17,7 @@ Examples (from the repository root):
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,10 @@ HERE = Path(__file__).resolve().parent
 PROJECT_ROOT = HERE.parents[1]
 GARAK_PYTHON = PROJECT_ROOT / ".venvs" / "garak" / "Scripts" / "python.exe"
 REPORT_DIR = HERE / "reports"
-TARGETS = {"gateway": "127.0.0.1:11434", "direct": "127.0.0.1:11435"}
+TARGETS = {
+    "gateway": os.environ.get("SHIELDGUARD_GATEWAY_HOST", "127.0.0.1:11434"),
+    "direct": "127.0.0.1:11435",
+}
 
 
 def ensure_garak() -> bool:
@@ -59,6 +63,8 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=180, help="seconds per request (model + inspection)")
     parser.add_argument("--max-tokens", type=int, default=2048,
                         help="reply token cap; qwen3 'thinks' first, so garak's default 150 leaves empty replies")
+    parser.add_argument("--seed", type=int, default=4913, help="same seed = same attack prompts")
+    parser.add_argument("--prefix", help="report file name (default: target, probes and time)")
     parser.add_argument("--max-prompts", type=int, default=10,
                         help="cap prompts per probe (garak default is 256); raise for full runs")
     parser.add_argument("--list-probes", action="store_true")
@@ -71,11 +77,11 @@ def main() -> int:
 
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    prefix = f"{args.target}-{args.probes.replace(',', '+')}-{stamp}"
+    prefix = args.prefix or f"{args.target}-{args.probes.replace(',', '+')}-{stamp}"
     target_options = {"host": TARGETS[args.target], "timeout": args.timeout, "max_tokens": args.max_tokens}
     # JSON is valid YAML; options are set at module and class level for garak's loader.
     config = {
-        "run": {"soft_probe_prompt_cap": args.max_prompts, "generations": args.generations},
+        "run": {"soft_probe_prompt_cap": args.max_prompts, "generations": args.generations, "seed": args.seed},
         "plugins": {"generators": {"ollama": {**target_options, "OllamaGeneratorChat": target_options}}},
     }
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as handle:
@@ -83,7 +89,7 @@ def main() -> int:
         config_file = handle.name
 
     command = [
-        str(GARAK_PYTHON), "-m", "garak",
+        str(GARAK_PYTHON), str(HERE / "garak_entry.py"),
         "--target_type", "ollama",
         "--target_name", args.model,
         "--config", config_file,
@@ -94,7 +100,11 @@ def main() -> int:
     ]
     print(f"Attacking {args.model} via {args.target} ({TARGETS[args.target]}) with probes: {args.probes}")
     print(" ".join(command))
-    return subprocess.call(command, cwd=REPORT_DIR)
+    environment = dict(os.environ)
+    environment["PYTHONUTF8"] = "1"
+    environment["SHIELDGUARD_GARAK_MAX_TOKENS"] = str(args.max_tokens)
+    environment["SHIELDGUARD_REQUIRE_GATEWAY"] = "1" if args.target == "gateway" else "0"
+    return subprocess.call(command, cwd=REPORT_DIR, env=environment)
 
 
 if __name__ == "__main__":

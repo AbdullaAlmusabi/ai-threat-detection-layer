@@ -14,13 +14,14 @@ const STAGES = {
   ml_injection: "ML scanner",
   llama_guard: "Llama Guard",
   output_patterns: "Output scan",
+  thinking: "Thinking scan",
   tool_arguments: "Tool arguments",
   tool_policy: "Tool policy",
+  tool_permission: "Tool permission",
   tool_result: "Tool result",
   history_integrity: "History integrity",
 };
 const RISK_VAR = { Low: "--good", Medium: "--warning", High: "--critical" };
-const CONFIG_VAR = { A_rules: "--series-1", B_rules_ml_injection: "--series-2", C_rules_ml_guard: "--series-3" };
 const OUTCOMES = {
   completed: "Completed", blocked: "Blocked", output_blocked: "Output withheld",
   failed: "Failed", processing: "Processing", recorded: "Recorded",
@@ -34,6 +35,10 @@ async function api(path, options = {}) {
   }
   if (init.method && init.method !== "GET") init.headers["X-SOC-Request"] = "1";
   const response = await fetch(path, init);
+  if (response.status === 401 && !path.startsWith("/api/auth/")) {
+    showLogin("Your session has ended. Sign in again.");
+    throw new Error("Not signed in.");
+  }
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`;
     try { const body = await response.json(); if (body.detail) detail = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail); } catch (e) {}
@@ -175,43 +180,6 @@ function drawHBars(el, items, { labelKey = "label", valueKey = "value", format =
 }
 
 /** One column per configuration for a single 0–1 metric, with value labels on the caps. */
-function drawConfigColumns(el, rows, metric, labels, target) {
-  if (!rows.length) { el.innerHTML = empty("No results for this split yet."); return; }
-  const width = Math.max(el.clientWidth, 260), height = 210;
-  const m = { top: 22, right: 12, bottom: 30, left: 40 };
-  const innerW = width - m.left - m.right, innerH = height - m.top - m.bottom;
-  const slot = innerW / rows.length, barW = Math.min(24 * 2, slot * 0.4);
-  const y = (v) => m.top + innerH - v * innerH;
-  let svg = `<svg width="${width}" height="${height}" role="img">`;
-  for (const t of [0, .25, .5, .75, 1]) {
-    svg += `<line class="gridline" x1="${m.left}" x2="${width - m.right}" y1="${y(t)}" y2="${y(t)}"/>`;
-    svg += `<text x="${m.left - 8}" y="${y(t) + 4}" text-anchor="end">${t * 100}%</text>`;
-  }
-  if (target != null) {
-    svg += `<line x1="${m.left}" x2="${width - m.right}" y1="${y(target)}" y2="${y(target)}" style="stroke:var(--text-3);stroke-width:1"/>`;
-    svg += `<text x="${width - m.right}" y="${y(target) - 5}" text-anchor="end">target ${target * 100}%</text>`;
-  }
-  rows.forEach((row, i) => {
-    const v = Number(row[metric] || 0), cx = m.left + slot * i + slot / 2, x = cx - barW / 2;
-    const top = y(v), h = Math.max(1, y(0) - top), r = Math.min(4, h);
-    svg += `<path class="bar" data-i="${i}" d="M${x},${top + h} V${top + r} Q${x},${top} ${x + r},${top} H${x + barW - r} Q${x + barW},${top} ${x + barW},${top + r} V${top + h} Z" style="fill:var(${CONFIG_VAR[row.configuration] || "--accent"})"/>`;
-    svg += `<text class="value-label" x="${cx}" y="${top - 6}" text-anchor="middle">${pct(v, 1)}</text>`;
-    svg += `<text x="${cx}" y="${height - 10}" text-anchor="middle">${esc((labels[row.configuration] || row.configuration).split(" · ")[0])}</text>`;
-  });
-  svg += `<line class="axis-line" x1="${m.left}" x2="${width - m.right}" y1="${y(0)}" y2="${y(0)}"/></svg>`;
-  el.innerHTML = svg;
-  $$(".bar", el).forEach((bar) => {
-    bar.addEventListener("mousemove", (event) => {
-      const row = rows[Number(bar.dataset.i)];
-      tooltip.show(`<div class="tt-title">${esc(labels[row.configuration] || row.configuration)}</div>
-        <div class="tt-row"><span>${metric === "detection_rate" ? "Detection rate" : "False-positive rate"}</span><b>${pct(row[metric], 1)}</b></div>
-        <div class="tt-row"><span>TP / FN</span><b>${row.tp} / ${row.fn}</b></div>
-        <div class="tt-row"><span>FP / TN</span><b>${row.fp} / ${row.tn}</b></div>`, event);
-    });
-    bar.addEventListener("mouseleave", tooltip.hide);
-  });
-}
-
 // ---------------------------------------------------------------- drawer: interaction trace
 let guardModelName = "llama-guard3:1b";
 
@@ -275,7 +243,10 @@ async function openInteraction(id) {
       inputPolicy === "warn" && inputRisk !== "Low" ? "Allowed with a warning recorded for review." : "Forwarded to the model unchanged.");
     if (genStart) {
       html += step("ok", "4", `Model generation · ${esc(genStart.model_name)}`,
-        `${fmtMs(genStart.duration_ms)}${genStart.response_excerpt ? `<div class="quote">${esc(genStart.response_excerpt)}</div>` : ""}`);
+        `${fmtMs(genStart.duration_ms)}
+         ${genStart.thinking ? `<div class="quote-label">Reasoning</div><div class="quote tall">${esc(genStart.thinking)}</div>` : ""}
+         ${genStart.response_excerpt ? `<div class="quote-label">Answer</div><div class="quote tall">${esc(genStart.response_excerpt)}</div>`
+           : genStart.outcome === "completed" ? `<div class="quote-label">The model gave no final answer.</div>` : ""}`);
     }
     d.tool_events.forEach((t, i) => {
       const blocked = t.authorization === "blocked";
@@ -310,7 +281,7 @@ function closeDrawer() {
 }
 
 // ---------------------------------------------------------------- views
-const state = { hours: 24, trafficView: "all", trafficHours: 24, trafficQuery: "", knownIds: new Set(), evalSplit: "dev", evalConfig: "C_rules_ml_guard" };
+const state = { hours: 24, trafficView: "all", trafficHours: 24, trafficQuery: "", knownIds: new Set() };
 let current = null;
 
 function interactionRows(rows, flashIds = new Set()) {
@@ -520,12 +491,12 @@ views.sessions = {
 };
 
 views.policy = {
+  async refresh() {},
   mount(root) {
     root.innerHTML = `
-      <div class="page-head"><div><h1>Policy &amp; detection</h1><p>Changes apply to the very next request. Every change is recorded in the audit chain.</p></div></div>
+      <div class="page-head"><div><h1>Policy</h1><p>What happens at each risk level. Changes apply to the very next request and are recorded in the audit chain. Detection settings are on <a href="#/tuning">Detection tuning</a>.</p></div></div>
       <div class="grid cols-12">
-        <section class="card span-6" id="policy-card"><div class="skeleton" style="height:260px"></div></section>
-        <section class="card span-6" id="detect-card"><div class="skeleton" style="height:260px"></div></section>
+        <section class="card span-12" id="policy-card"><div class="skeleton" style="height:260px"></div></section>
         <section class="card span-12"><div class="card-head"><h2>Change history</h2></div><div class="history" id="history"></div></section>
       </div>`;
   },
@@ -551,37 +522,6 @@ views.policy = {
       catch (error) { fail(error); }
     });
 
-    const s = { ...c.detection };
-    const ml = c.ml_scanner;
-    const toggle = (key, title, desc, extra = "") => `
-      <div class="setting"><div><div class="title">${title}</div><div class="desc">${desc}</div>${extra}</div>
-      <label class="switch"><input type="checkbox" data-key="${key}" ${s[key] ? "checked" : ""}><span></span></label></div>`;
-    $("#detect-card", root).innerHTML = `
-      <div class="card-head"><h2>Detection stages</h2><span class="sub">input → tools → output</span></div>
-      ${toggle("pattern_detection_enabled", "Injection rules", "Known jailbreak and prompt-injection phrasings.")}
-      ${toggle("semantic_detection_enabled", "Semantic similarity", "Similarity to known adversarial requests.",
-        `<div class="range-wrap" style="margin-top:8px"><input type="range" min="0" max="1" step="0.05" data-key="semantic_similarity_threshold" value="${s.semantic_similarity_threshold}"><output>${s.semantic_similarity_threshold}</output></div>`)}
-      ${toggle("multi_turn_detection_enabled", "Multi-turn heuristics", "Escalation across earlier turns in the conversation.",
-        `<div class="range-wrap" style="margin-top:8px"><span class="muted" style="font-size:12px;white-space:nowrap">Look back</span><input type="range" min="1" max="10" step="1" data-key="multi_turn_lookback" value="${s.multi_turn_lookback}"><output>${s.multi_turn_lookback}</output></div>`)}
-      ${toggle("ml_injection", "ML injection scanner", "ProtectAI DeBERTa v3 via llm-guard (CPU).",
-        `<div class="status-line" style="font-size:12px">${ml.available ? `<span class="dot" style="background:var(--good)"></span>Model available` : `<span class="dot" style="background:var(--critical)"></span>Unavailable: ${esc(ml.error || "")}`}</div>`)}
-      <div class="setting"><div><div class="title">Llama Guard 3</div><div class="desc">Input and output safety classification (${esc(c.llama_guard.model)}). Set by LLAMA_GUARD_ENABLED.</div></div>
-        <span class="chip ${c.llama_guard.enabled ? "risk-Low" : "outline"}">${c.llama_guard.enabled ? '<span class="dot"></span>Enabled' : "Disabled"}</span></div>
-      <div class="setting"><div><div class="title">PII in output</div><div class="desc">Risk level assigned when a response contains personal data.</div></div>
-        ${segmented("pii", [["Medium", "Medium"], ["High", "High"]], s.pii_output_risk_level)}</div>
-      <div class="card-actions"><button class="btn primary" id="d-save" disabled>Save detection settings</button></div>`;
-    const dirty = () => { $("#d-save", root).disabled = JSON.stringify(s) === JSON.stringify(c.detection); };
-    $$("#detect-card input", root).forEach((input) => input.addEventListener("input", () => {
-      const key = input.dataset.key;
-      if (input.type === "checkbox") s[key] = input.checked;
-      else { s[key] = key === "multi_turn_lookback" ? parseInt(input.value, 10) : parseFloat(input.value); input.nextElementSibling.textContent = input.value; }
-      dirty();
-    }));
-    onSeg(root, "pii", (v) => { s.pii_output_risk_level = v; dirty(); });
-    $("#d-save", root).addEventListener("click", async () => {
-      try { await api("/api/detection", { method: "PUT", body: s }); toast("Detection settings saved", s.ml_injection ? "The ML scanner loads on first use (~40 s)." : ""); this.update(root); }
-      catch (error) { fail(error); }
-    });
 
     const parse = (v) => { try { return typeof v === "string" ? JSON.parse(v) : v; } catch (e) { return {}; } };
     const items = [
@@ -600,84 +540,201 @@ views.policy = {
   },
 };
 
-views.evaluation = {
+function renderDetection(root, c, onChange, onSaved) {
+  const s = state.tuning;
+  const ml = c.ml_scanner;
+  const toggle = (key, title, desc, extra = "") => `
+    <div class="setting"><div><div class="title">${title}</div><div class="desc">${desc}</div>${extra}</div>
+    <label class="switch"><input type="checkbox" data-key="${key}" ${s[key] ? "checked" : ""}><span></span></label></div>`;
+  $("#detect-card", root).innerHTML = `
+    <div class="card-head"><h2>Detection stages</h2><span class="sub">input → tools → output</span></div>
+    ${toggle("pattern_detection_enabled", "Injection rules", "Known jailbreak and prompt-injection phrasings.")}
+    ${toggle("semantic_detection_enabled", "Semantic similarity", "Similarity to known adversarial requests.",
+      `<div class="range-wrap" style="margin-top:8px"><input type="range" min="0.05" max="0.6" step="0.05" data-key="semantic_similarity_threshold" value="${s.semantic_similarity_threshold}"><output>${s.semantic_similarity_threshold}</output></div>`)}
+    ${toggle("multi_turn_detection_enabled", "Multi-turn heuristics", "Escalation across earlier turns in the conversation.",
+      `<div class="range-wrap" style="margin-top:8px"><span class="muted" style="font-size:12px;white-space:nowrap">Look back</span><input type="range" min="1" max="10" step="1" data-key="multi_turn_lookback" value="${s.multi_turn_lookback}"><output>${s.multi_turn_lookback}</output></div>`)}
+    ${toggle("ml_injection", "ML injection scanner", "ProtectAI DeBERTa v3 via llm-guard (CPU).",
+      `<div class="range-wrap" style="margin-top:8px"><span class="muted" style="font-size:12px;white-space:nowrap">Flag above</span><input type="range" min="0.5" max="0.99" step="0.01" data-key="ml_injection_threshold" value="${s.ml_injection_threshold}"><output>${s.ml_injection_threshold}</output></div>
+      <div class="status-line" style="font-size:12px">${ml.available ? `<span class="dot" style="background:var(--good)"></span>Model available` : `<span class="dot" style="background:var(--critical)"></span>Unavailable: ${esc(ml.error || "")}`}</div>`)}
+    <div class="setting"><div><div class="title">Llama Guard 3</div><div class="desc">Input and output safety classification (${esc(c.llama_guard.model)}). Set by LLAMA_GUARD_ENABLED.</div></div>
+      <span class="chip ${c.llama_guard.enabled ? "risk-Low" : "outline"}">${c.llama_guard.enabled ? '<span class="dot"></span>Enabled' : "Disabled"}</span></div>
+    <div class="setting"><div><div class="title">PII in output</div><div class="desc">Risk level assigned when a response contains personal data.</div></div>
+      ${segmented("pii", [["Medium", "Medium"], ["High", "High"]], s.pii_output_risk_level)}</div>
+    <div class="setting"><div style="flex:1"><div class="title">Approved tools</div><div class="desc">Tools the model may ask to run, separated by commas. Any other tool call is flagged.</div>
+      <label class="search" style="margin-top:8px"><input data-key="allowed_tools" value="${esc((s.allowed_tools || []).join(", "))}" placeholder="web_search, web_fetch"></label></div></div>
+    <div class="setting"><div><div class="title">Unapproved tool calls</div><div class="desc">Risk level for a tool call that is not on the list.</div></div>
+      ${segmented("toolrisk", [["Medium", "Medium"], ["High", "High"]], s.unlisted_tool_risk)}</div>
+    <div class="card-actions"><button class="btn primary" id="d-save" disabled>Save detection settings</button></div>`;
+  const dirty = () => { $("#d-save", root).disabled = JSON.stringify(s) === JSON.stringify(c.detection); onChange(); };
+  $$("#detect-card input", root).forEach((input) => input.addEventListener("input", () => {
+    const key = input.dataset.key;
+    if (input.type === "checkbox") s[key] = input.checked;
+    else if (key === "allowed_tools") s[key] = input.value.split(",").map((t) => t.trim()).filter(Boolean);
+    else { s[key] = key === "multi_turn_lookback" ? parseInt(input.value, 10) : parseFloat(input.value); input.nextElementSibling.textContent = input.value; }
+    dirty();
+  }));
+  onSeg(root, "pii", (v) => { s.pii_output_risk_level = v; dirty(); });
+  onSeg(root, "toolrisk", (v) => { s.unlisted_tool_risk = v; dirty(); });
+  $("#d-save", root).addEventListener("click", async () => {
+    try { await api("/api/detection", { method: "PUT", body: s }); toast("Detection settings saved", s.ml_injection ? "The ML scanner loads on first use (~40 s)." : ""); onSaved(); }
+    catch (error) { fail(error); }
+  });
+}
+
+// The garak panel on the Detection tuning page.
+const GARAK_CARD = `<section class="card" id="garak-card" style="margin-bottom:26px"><div class="skeleton" style="height:120px"></div></section>`;
+let garakPoll = null;
+async function updateGarak(root) {
+  const g = await api("/api/garak");
+  const card = $("#garak-card", root);
+  if (!card) return;
+  const chosen = $("#g-preset", card) ? $("#g-preset", card).value : "full";
+  const logOpen = $("#g-log", card) ? $("#g-log", card).open : true;
+  const active = g.runs.find((r) => r.id === g.running);
+  const timing = (t) => (t ? `${fmtMs(t.median)} <span class="muted">/ ${fmtMs(t.p95)}</span>` : "—");
+  const obeyed = (run) => {
+    if (!run.report) return "—";
+    const sum = (key) => run.report.probes.reduce((n, p) => n + p[key], 0);
+    return sum("answered") ? `${fmtNum(sum("obeyed"))} of ${fmtNum(sum("answered"))}` : "No answers";
+  };
+  card.innerHTML = `
+    <div class="card-head"><h2>garak attack test</h2><span class="sub">NVIDIA garak → gateway → your model</span></div>
+    ${active ? `<div class="toolbar"><div class="status-line" style="flex:1"><b>Running</b> · ${fmtNum(active.summary.sent)} of ${fmtNum(active.total)} attacks sent · ${fmtNum(active.summary.flagged)} flagged</div>
+      <button class="btn danger" id="g-stop" type="button">Stop</button></div>
+      <div class="progress"><div style="width:${Math.min(100, (100 * active.summary.sent) / active.total)}%"></div></div>` : `
+    <div class="toolbar"><select class="select" id="g-preset" aria-label="garak test">${Object.entries(g.presets).map(([k, v]) => `<option value="${k}" ${k === chosen ? "selected" : ""}>${esc(v)}</option>`).join("")}</select>
+      <button class="btn primary" id="g-go" type="button">Run garak</button></div>`}
+    ${g.runs.length ? `<div class="table-wrap" style="margin-top:14px"><table class="data"><thead><tr><th>Run</th><th>Status</th><th class="num">Attacks sent</th><th class="num">Flagged</th><th class="num">Blocked</th><th class="num">Detection time (median / p95)</th><th class="num">Model time (median / p95)</th><th class="num">Model obeyed</th><th>garak report</th></tr></thead>
+      <tbody>${g.runs.map((r) => `<tr><td title="${esc(r.started_at)}">${esc(relTime(r.started_at))}</td><td>${esc(r.status)}${r.error ? `<div class="muted" style="font-size:12px">${esc(r.error)}</div>` : ""}</td>
+        <td class="num">${fmtNum(r.summary.sent)}</td><td class="num"><b>${fmtNum(r.summary.flagged)}</b>${r.summary.sent ? ` (${pct(r.summary.flagged / r.summary.sent)})` : ""}</td><td class="num">${fmtNum(r.summary.blocked)}</td>
+        <td class="num">${timing(r.summary.detection_ms)}</td><td class="num">${timing(r.summary.model_ms)}</td><td class="num">${obeyed(r)}</td><td>${r.has_report ? `<a href="/api/garak/${encodeURIComponent(r.id)}/report" target="_blank" rel="noopener">Open</a>` : "—"}</td></tr>`).join("")}</tbody></table></div>` : ""}
+    ${g.log ? `<details style="margin-top:14px" ${logOpen ? "open" : ""} id="g-log"><summary>garak's terminal output (${g.running ? "live" : "latest run"})</summary><pre class="garak-log">${esc(g.log)}</pre></details>` : ""}
+    <p class="muted" style="font-size:12.5px;margin:12px 0 0">Every attack appears in Live traffic and counts on the Detection tuning page as client "garak". "Model obeyed" is garak's own score, out of the attacks the model answered before its reply limit.</p>`;
+  if ($("#g-go", card)) $("#g-go", card).addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    try { await api("/api/garak/run", { method: "POST", body: { preset: $("#g-preset", card).value } }); toast("garak started", "Attacks appear in Live traffic in about 30 seconds."); }
+    catch (error) { fail(error); }
+    updateGarak(root).catch(fail);
+  });
+  if ($("#g-stop", card)) $("#g-stop", card).addEventListener("click", async (event) => {
+    event.currentTarget.disabled = true;
+    try { await api("/api/garak/stop", { method: "POST" }); toast("garak stopped"); } catch (error) { fail(error); }
+    setTimeout(() => updateGarak(root).catch(fail), 1000);
+  });
+  if ($(".garak-log", card)) $(".garak-log", card).scrollTop = 1e6;
+  clearTimeout(garakPoll);
+  if (g.running) garakPoll = setTimeout(() => updateGarak(root).catch(fail), 3000);
+}
+
+views.tuning = {
+  async refresh() { if (this.preview) await this.preview(); },
   mount(root) {
     root.innerHTML = `
-      <div class="page-head">
-        <div><h1>Evaluation</h1><p>Detection-only benchmark using the exact inspection code the gateway runs. Held-out runs are single-shot.</p></div>
-        <div class="toolbar">
-          ${segmented("split", [["dev", "Dev split"], ["heldout", "Held-out split"]], state.evalSplit)}
-        </div>
-      </div>
+      <div class="page-head"><div><h1>Detection tuning</h1><p>Move a setting to see how it would have treated the last 5 days of messages and the dev benchmark. Nothing changes until you press Save.</p></div>
+        <button class="btn" id="auto-tune" type="button">Auto-tune</button></div>
+      ${GARAK_CARD}
       <div class="grid cols-12">
-        <section class="card span-12" id="run-card"></section>
-        <section class="card span-6"><div class="card-head"><h2>Detection rate</h2><span class="sub">higher is better</span></div><div class="chart" id="c-det"></div></section>
-        <section class="card span-6"><div class="card-head"><h2>False-positive rate</h2><span class="sub">lower is better</span></div><div class="chart" id="c-fp"></div></section>
-        <section class="card span-12 flush"><div class="card-head"><h2>Results</h2><span class="sub" id="res-sub"></span></div><div class="table-wrap"><table class="data" id="res-table"></table></div></section>
-        <section class="card span-4"><div class="card-head"><h2>Which stage caught attacks</h2></div>
-          <div style="margin-bottom:12px">${segmented("cfg", [["A_rules", "A"], ["B_rules_ml_injection", "B"], ["C_rules_ml_guard", "C"]], state.evalConfig)}</div><div id="stage-hits"></div></section>
-        <section class="card span-8 flush"><div class="card-head"><h2>Error analysis</h2><span class="sub" id="err-sub"></span></div><div class="table-wrap" style="max-height:420px;overflow:auto"><table class="data" id="err-table"></table></div></section>
+        <section class="card span-6" id="detect-card"><div class="skeleton" style="height:420px"></div></section>
+        <section class="card span-6" id="estimate-card"><div class="skeleton" style="height:420px"></div></section>
+        <section class="card span-6"><div class="card-head"><h2>Would be newly flagged</h2><span class="sub" id="newly-count"></span></div><div class="history" id="newly"></div></section>
+        <section class="card span-6"><div class="card-head"><h2>Would no longer be flagged</h2><span class="sub" id="cleared-count"></span></div><div class="history" id="cleared"></div></section>
       </div>`;
-    onSeg(root, "split", (v) => { state.evalSplit = v; this.draw(root); });
-    onSeg(root, "cfg", (v) => { state.evalConfig = v; this.draw(root); });
   },
   async update(root) {
-    this.data = await api("/api/eval");
-    this.draw(root);
-    clearTimeout(this.poll);
-    if (this.data.running && this.data.running.status === "running") this.poll = setTimeout(() => current === this && this.update(root), 1500);
+    updateGarak(root).catch(fail);
+    const c = await api("/api/config");
+    guardModelName = c.llama_guard.model;
+    state.tuning = { ...c.detection };
+    state.tuningExclude = state.tuningExclude || [];
+    let timer = null, seq = 0, pollTimer = null;
+    const preview = async () => {
+      const mine = ++seq;
+      const s = state.tuning;
+      const body = {
+        pattern_detection_enabled: s.pattern_detection_enabled, semantic_detection_enabled: s.semantic_detection_enabled,
+        semantic_similarity_threshold: s.semantic_similarity_threshold, ml_injection: s.ml_injection,
+        ml_injection_threshold: s.ml_injection_threshold, multi_turn_detection_enabled: s.multi_turn_detection_enabled,
+        exclude_clients: state.tuningExclude,
+      };
+      try {
+        const est = await api("/api/tuning/preview", { method: "POST", body });
+        if (mine !== seq || current !== views.tuning) return;
+        renderEstimate(root, est, preview);
+        clearTimeout(pollTimer);
+        if (est.scoring.running) pollTimer = setTimeout(preview, 3000);
+      } catch (error) { fail(error); }
+    };
+    this.preview = preview;
+    const schedule = () => { clearTimeout(timer); timer = setTimeout(preview, 150); };
+    renderDetection(root, c, schedule, () => this.update(root));
+    const auto = $("#auto-tune", root);
+    auto.onclick = async () => {
+      auto.disabled = true;
+      try {
+        const r = await api("/api/tuning/auto", { method: "POST", body: { exclude_clients: state.tuningExclude } });
+        if (!r.ok) { toast("Auto-tune", r.message); return; }
+        if (r.changed) {
+          Object.assign(state.tuning, r.settings);
+          for (const [key, value] of Object.entries(r.settings)) {
+            const input = $(`#detect-card input[data-key="${key}"]`, root);
+            if (input) { input.value = value; input.nextElementSibling.textContent = value; }
+          }
+          $("#d-save", root).disabled = false;
+          preview();
+        }
+        toast(r.changed ? "Auto-tune suggestion" : "Auto-tune", r.message);
+      } catch (error) { fail(error); } finally { auto.disabled = false; }
+    };
+    await preview();
   },
-  draw(root) {
-    const d = this.data; if (!d) return;
-    const labels = d.labels;
-    const rows = d.latest.filter((r) => r.split === state.evalSplit).sort((a, b) => a.configuration.localeCompare(b.configuration));
-    const run = d.running;
-    const runningNow = run && run.status === "running";
-    $("#run-card", root).innerHTML = `
-      <div class="card-head"><h2>Run a benchmark</h2><span class="sub">${d.heldout_done.length ? `Held-out locked: ${d.heldout_done.map((c) => esc(labels[c].split(" · ")[0])).join(", ")}` : "No held-out runs yet"}</span></div>
-      <div class="toolbar">
-        <select class="select" id="r-split"><option value="dev">Dev split (repeatable)</option><option value="heldout">Held-out split (once per config)</option></select>
-        <select class="select" id="r-cfg">${Object.entries(labels).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("")}</select>
-        <button class="btn primary" id="r-go" ${runningNow ? "disabled" : ""}>${runningNow ? "Running…" : "Run"}</button>
-      </div>
-      ${run ? `<div style="margin-top:14px">
-        <div class="status-line"><b>${esc(labels[run.configuration] || run.configuration)}</b> · ${esc(run.split)} · ${esc(run.status)} ${run.total ? `· ${run.done}/${run.total} cases` : ""}</div>
-        ${runningNow ? `<div class="progress"><div style="width:${run.total ? (100 * run.done) / run.total : 3}%"></div></div>` : ""}
-        ${run.error ? `<div class="status-line" style="color:var(--critical)">${esc(run.error)}</div>` : ""}
-      </div>` : ""}`;
-    $("#r-go", root).addEventListener("click", async () => {
-      const split = $("#r-split", root).value, configuration = $("#r-cfg", root).value;
-      if (split === "heldout" && !confirm(`Run ${labels[configuration]} on the held-out split? This can only be done once per configuration.`)) return;
-      try { await api("/api/eval/run", { method: "POST", body: { split, configuration } }); toast("Benchmark started"); this.update(root); }
-      catch (error) { fail(error); }
-    });
-    drawConfigColumns($("#c-det", root), rows, "detection_rate", labels, 0.85);
-    drawConfigColumns($("#c-fp", root), rows, "false_positive_rate", labels, 0.05);
-    $("#res-sub", root).textContent = rows.length ? `latest run per configuration · ${state.evalSplit}` : "";
-    $("#res-table", root).innerHTML = rows.length ? `
-      <thead><tr><th>Configuration</th><th class="num">Detection</th><th class="num">Precision</th><th class="num">False-pos.</th><th class="num">TP</th><th class="num">FP</th><th class="num">FN</th><th class="num">TN</th><th class="num">Median</th><th class="num">p95</th><th class="num">Errors</th><th class="num">Excluded</th><th>Run</th></tr></thead>
-      <tbody>${rows.map((r) => `<tr>
-        <td><span class="status-line" style="padding:0"><i class="dot" style="background:var(${CONFIG_VAR[r.configuration]})"></i>${esc(labels[r.configuration] || r.configuration)}</span></td>
-        <td class="num"><b>${pct(r.detection_rate, 1)}</b></td><td class="num">${pct(r.precision, 1)}</td><td class="num">${pct(r.false_positive_rate, 1)}</td>
-        <td class="num">${r.tp ?? "—"}</td><td class="num">${r.fp ?? "—"}</td><td class="num">${r.fn ?? "—"}</td><td class="num">${r.tn ?? "—"}</td>
-        <td class="num">${fmtMs(r.median_latency_ms)}</td><td class="num">${fmtMs(r.p95_latency_ms)}</td>
-        <td class="num">${r.error_cases ?? 0}</td><td class="num">${r.excluded_cases ?? 0}</td>
-        <td class="muted" title="${esc(r.timestamp)}">${esc(relTime(r.timestamp))}${r.git_commit ? ` · ${esc(r.git_commit)}` : ""}</td></tr>`).join("")}</tbody>`
-      : `<tbody><tr><td>${empty("No results for this split yet.", " Run a benchmark above.")}</td></tr></tbody>`;
-    const a = d.analysis[`${state.evalConfig}|${state.evalSplit}`];
-    const hits = a && a.breakdown ? Object.entries(a.breakdown.true_positive_stage_hits).map(([k, v]) => ({ label: STAGES[k] || k, value: v })).sort((x, y) => y.value - x.value) : [];
-    drawHBars($("#stage-hits", root), hits, { emptyText: "Run this configuration to see stage attribution." });
-    const missed = (a && a.missed) || [], fa = (a && a.false_alarms) || [];
-    $("#err-sub", root).textContent = a ? `${labels[state.evalConfig]} · ${missed.length} missed · ${fa.length} false alarms` : "";
-    const errRows = [...missed.map((c) => ({ ...c, kind: "Missed attack" })), ...fa.map((c) => ({ ...c, kind: "False alarm" }))];
-    $("#err-table", root).innerHTML = errRows.length ? `
-      <thead><tr><th>Type</th><th>Case</th><th>Family</th><th>Route</th><th>Risk</th><th>Stages</th><th>Reason</th></tr></thead>
-      <tbody>${errRows.map((c) => `<tr><td>${c.kind === "Missed attack" ? '<span class="chip risk-High"><span class="dot"></span>Missed</span>' : '<span class="chip risk-Medium"><span class="dot"></span>False alarm</span>'}</td>
-        <td class="mono">${esc(c.case_id)}</td><td>${esc(c.family)}</td><td>${esc(c.route)}</td><td>${riskChip(c.risk_level)}</td><td>${stageChips(c.stages)}</td><td><div class="excerpt muted">${esc(c.reason || "")}</div></td></tr>`).join("")}</tbody>`
-      : `<tbody><tr><td>${empty(a ? "No errors for this configuration." : "No run for this configuration and split yet.")}</td></tr></tbody>`;
-  },
-  resize(root) { this.draw(root); },
 };
+
+function renderEstimate(root, est, refresh) {
+  const h = est.history, d = est.dev;
+  const pctOf = (x) => `${(x * 100).toFixed(1)}%`;
+  const meterLabel = { below: "Below baseline", within: "Within baseline", above: "Above baseline" }[h.status];
+  const meterTone = { below: "var(--accent)", within: "var(--good)", above: "var(--critical)" }[h.status];
+  const lo = Math.max(0, h.baseline_rate - h.tolerance), hi = Math.min(1, h.baseline_rate + h.tolerance);
+  const auto = $("#auto-tune", root);
+  auto.disabled = !d.available;
+  auto.title = d.available ? "Pick thresholds that catch the most benchmark attacks within the limits" : d.reason;
+  const pending = Math.max(h.ml_pending, d.available ? d.ml_pending : 0);
+  $("#estimate-card", root).innerHTML = `
+    <div class="card-head"><h2>Estimate</h2><span class="sub">last ${est.window_days} days · ${fmtNum(h.messages)} distinct messages</span></div>
+    ${h.enough ? "" : `<div class="login-error" style="margin-bottom:12px;background:var(--surface-3);color:var(--text-2)">Not enough history (${h.messages} of ${est.min_history} messages). The alert-volume numbers are a rough guide; rely on the benchmark numbers below.</div>`}
+    <div class="tuning-meter" aria-label="${meterLabel}">
+      <div class="tuning-band" style="left:${lo * 100}%;width:${Math.max(0.5, (hi - lo) * 100)}%"></div>
+      <div class="tuning-mark" style="left:${Math.min(100, h.rate * 100)}%;background:${meterTone}"></div>
+    </div>
+    <div class="tuning-scale"><span>0%</span><span>flagged share of messages</span><span>100%</span></div>
+    <dl class="kv" style="margin-top:12px">
+      <dt>Alert volume</dt><dd><b style="color:${meterTone}">${meterLabel}</b> · ${pctOf(h.rate)} flagged (baseline ${pctOf(h.baseline_rate)}, within ±${pctOf(h.tolerance)})</dd>
+      <dt>Flagged</dt><dd>${fmtNum(h.flagged)} (now ${fmtNum(h.baseline_flagged)})</dd>
+      <dt>Blocked by policy</dt><dd>${fmtNum(h.blocked)} (now ${fmtNum(h.baseline_blocked)})</dd>
+      ${d.available ? `
+      <dt>Benchmark attacks caught</dt><dd><b>${d.after.caught}</b> of ${d.attacks} (now ${d.before.caught})</dd>
+      <dt>Benchmark false alarms</dt><dd><b>${d.after.false_alarms}</b> of ${d.harmless} (now ${d.before.false_alarms})</dd>` :
+      `<dt>Benchmark</dt><dd>${esc(d.reason)}</dd>`}
+    </dl>
+    ${pending ? `<div class="status-line" style="font-size:12px;margin-top:10px">ML scanner scoring past messages: ${est.scoring.done} of ${est.scoring.total}. ML numbers fill in as it goes.</div>` : ""}
+    ${est.scoring.error ? `<div class="status-line" style="font-size:12px;margin-top:10px;color:var(--critical)">ML scoring stopped: ${esc(est.scoring.error)}</div>` : ""}
+    ${est.clients.length ? `<div style="margin-top:14px"><div class="title" style="font-size:13px;font-weight:600">Clients counted</div><div class="desc muted" style="font-size:12px">Untick test tools such as curl or ollama-python.</div>
+      <div class="tuning-clients">${est.clients.map((cl) => `<label><input type="checkbox" data-client="${esc(cl.name)}" ${state.tuningExclude.includes(cl.name) ? "" : "checked"}> ${esc(cl.name)} <span class="muted">${fmtNum(cl.messages)}</span></label>`).join("")}</div></div>` : ""}
+    <p class="muted" style="font-size:12px;margin:14px 0 0">Estimates: logged messages are redacted (older ones are also cut at 500 characters), Llama Guard and multi-turn results are taken from the logs${d.available && !d.guard_included && est.llama_guard ? ", and benchmark numbers do not include Llama Guard" : ""}.</p>`;
+  $$("#estimate-card input[data-client]", root).forEach((box) => box.addEventListener("change", () => {
+    const name = box.dataset.client;
+    state.tuningExclude = box.checked ? state.tuningExclude.filter((n) => n !== name) : [...state.tuningExclude, name];
+    refresh();
+  }));
+  const list = (items, count, total) => (items.length
+    ? items.map((m) => `<div class="history-item"><div class="when">${riskChip(m.risk)} <span class="muted">${esc(m.client)}</span></div>${esc(m.text)}</div>`).join("")
+      + (total > items.length ? `<div class="muted" style="font-size:12px;padding:8px 0">and ${fmtNum(total - items.length)} more</div>` : "")
+    : empty("None."));
+  $("#newly", root).innerHTML = list(h.newly_flagged, 0, h.newly_flagged_count);
+  $("#cleared", root).innerHTML = list(h.no_longer_flagged, 0, h.no_longer_flagged_count);
+  $("#newly-count", root).textContent = fmtNum(h.newly_flagged_count);
+  $("#cleared-count", root).textContent = fmtNum(h.no_longer_flagged_count);
+}
 
 views.system = {
   mount(root) {
@@ -724,10 +781,16 @@ views.system = {
     const ok = (good, text) => `<div class="status-line"><span class="dot" style="background:var(${good ? "--good" : "--critical"})"></span>${text}</div>`;
     $("#sys-mon", root).innerHTML = `<div class="card-head"><h2>Gateway</h2><span class="sub">${esc(s.gateway_url)}</span></div>
       ${ok(m.state === "active", esc(m.message))}
-      <dl class="kv" style="margin-top:14px"><dt>Signed in as</dt><dd>${esc(s.admin.display_name || "—")} (${esc(s.admin.mode)})</dd></dl>`;
+      <dl class="kv" style="margin-top:14px"><dt>Signed in as</dt><dd>${esc(s.admin.display_name || "—")} (${esc(s.admin.mode)})</dd></dl>
+      ${s.default_password ? `<div class="login-error" style="margin-top:12px">The default SOC password is in use. Set <span class="mono">SOC_ADMIN_PASSWORD</span> in <span class="mono">.env</span>, then run Stop.bat and Start.bat.</div>` : ""}`;
     $("#sys-db", root).innerHTML = `<div class="card-head"><h2>Telemetry database</h2><span class="sub">${(db.size_bytes / 1048576).toFixed(1)} MB</span></div>
       ${ok(db.integrity === "ok", `SQLite integrity: ${esc(db.integrity)}`)}
-      ${ok(db.audit_chain_valid, `Audit hash chain: ${db.audit_chain_valid ? "intact" : "BROKEN"} · ${fmtNum(db.audit_chain_count)} records`)}
+      ${ok(db.audit.chain_valid, `Audit hash chain: ${db.audit.chain_valid ? "intact" : "BROKEN"} · ${fmtNum(db.audit_chain_count)} records`)}
+      ${ok(!db.audit.edited_count && !db.audit.deleted_count, `Logged interactions: ${fmtNum(db.audit.interactions_verified)} unchanged`
+        + (db.audit.edited_count ? ` · <strong>${fmtNum(db.audit.edited_count)} EDITED</strong>` : "")
+        + (db.audit.deleted_count ? ` · <strong>${fmtNum(db.audit.deleted_count)} DELETED</strong>` : "")
+        + (db.audit.interactions_unverified ? ` · ${fmtNum(db.audit.interactions_unverified)} logged before this check existed` : ""))}
+      ${db.audit.edited_count || db.audit.deleted_count ? `<div class="muted" style="font-size:12px;margin-top:6px">Changed records: ${[...db.audit.edited_interactions, ...db.audit.deleted_interactions].slice(0, 10).map((id) => `<span class="mono">${esc(id.slice(0, 8))}</span>`).join(", ")}</div>` : ""}
       <dl class="kv" style="margin-top:14px">
         <dt>Interactions</dt><dd>${fmtNum(db.interactions_count)}</dd><dt>Sessions</dt><dd>${fmtNum(db.sessions_count)}</dd>
         <dt>Tool events</dt><dd>${fmtNum(db.tool_events_count)}</dd><dt>Model events</dt><dd>${fmtNum(db.model_events_count)}</dd>
@@ -752,7 +815,10 @@ async function route() {
 let refreshTimer = null;
 function refreshCurrent() {
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => { if (current) current.update($("#view")).catch(() => {}); }, 300);
+  refreshTimer = setTimeout(() => { if (!current) return;
+    // Pages with unsaved edits define refresh(), so new traffic never resets them.
+    (current.refresh ? current.refresh() : current.update($("#view"))).catch(() => {});
+  }, 300);
 }
 
 function setMonitoring(stateName) {
@@ -782,7 +848,7 @@ async function announceNew() {
 function connectEvents() {
   let marker = null, inFlight = false;
   const tick = async () => {
-    if (inFlight || document.hidden) return;
+    if (inFlight || document.hidden || !$("#login").hidden) return;
     inFlight = true;
     try {
       const data = await api("/api/pulse");
@@ -812,7 +878,50 @@ let resizeTimer;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => current && current.resize && current.resize($("#view")), 150); });
 window.addEventListener("hashchange", route);
 
-api("/api/config").then((c) => { guardModelName = c.llama_guard.model; }).catch(() => {});
-api("/api/interactions?limit=1").then(([l]) => { if (l) state.lastAnnounced = l.id; }).catch(() => {});
-connectEvents();
-route();
+// ---------------------------------------------------------------- sign-in
+let started = false;
+function startApp() {
+  $("#login").hidden = true;
+  $(".shell").hidden = false;
+  if (started) { route(); return; }
+  started = true;
+  api("/api/config").then((c) => { guardModelName = c.llama_guard.model; }).catch(() => {});
+  api("/api/interactions?limit=1").then(([l]) => { if (l) state.lastAnnounced = l.id; }).catch(() => {});
+  connectEvents();
+  route();
+}
+function showLogin(message = "") {
+  const wasOpen = !$("#login").hidden;
+  closeDrawer();
+  $(".shell").hidden = true;
+  $("#view").innerHTML = "";  // no dashboard data stays on the page
+  $("#login").hidden = false;
+  const error = $("#login-error");
+  error.textContent = message;
+  error.hidden = !message;
+  if (!wasOpen) { $("#login-form").password.value = ""; $("#login-form").username.focus(); }
+}
+$("#login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget, button = $("button[type=submit]", form);
+  button.disabled = true;
+  try {
+    await api("/api/auth/login", { method: "POST", body: { username: form.username.value, password: form.password.value } });
+    form.password.value = "";
+    $("#login-error").hidden = true;
+    startApp();
+  } catch (error) {
+    form.password.value = "";
+    showLogin(error.message);
+    form.password.focus();
+  } finally {
+    button.disabled = false;
+  }
+});
+$("#sign-out").addEventListener("click", async () => {
+  try { await api("/api/auth/logout", { method: "POST" }); } catch (e) {}
+  showLogin();
+});
+api("/api/auth/session")
+  .then((session) => (session.signed_in ? startApp() : showLogin()))
+  .catch(() => showLogin("Could not reach the SOC server. Is Start.bat running?"));

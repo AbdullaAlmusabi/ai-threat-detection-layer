@@ -4,14 +4,13 @@ Run:  python -m uvicorn shieldguard.soc.app:app --host 127.0.0.1 --port 8501
 """
 
 import csv
+import hmac
 import io
 import json
 import os
-import subprocess
-import sys
-import tempfile
+import secrets
 import threading
-import uuid
+import time
 from collections import Counter
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -25,19 +24,22 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from shieldguard.paths import PROJECT_ROOT, RUNS_DIR, SOC_STATIC_DIR
+from shieldguard.hosts import allowed_hosts
+from shieldguard.paths import SOC_STATIC_DIR
+from shieldguard.soc import garak_runs, tuning
 from shieldguard.storage import database
 from shieldguard.soc.analytics import session_activity_status
 from shieldguard.detection.detector import ml_injection_status
 from shieldguard.detection.llama_guard import guard_enabled, guard_model_name
 
 STATIC_DIR = SOC_STATIC_DIR
-EVAL_DIR = RUNS_DIR
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://127.0.0.1:11434").rstrip("/")
 RISK_LEVELS = ("Low", "Medium", "High")
 
 app = FastAPI(title="ShieldGuard SOC", docs_url=None, redoc_url=None)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts(), www_redirect=False)
 
 
 # --------------------------------------------------------------------------
@@ -45,10 +47,53 @@ app = FastAPI(title="ShieldGuard SOC", docs_url=None, redoc_url=None)
 # --------------------------------------------------------------------------
 
 
+SESSION_COOKIE = "soc_session"  # not "guardrail_session": cookies are shared across ports
+SESSION_SECONDS = 8 * 60 * 60
+MAX_FAILED_SIGN_INS = 5
+LOCKOUT_SECONDS = 60
+DEFAULT_USERNAME = "admin"
+DEFAULT_PASSWORD = "Admin"
+
+_sessions: dict[str, dict[str, Any]] = {}
+_sign_in_state = {"failures": 0, "locked_until": 0.0}
+_auth_lock = threading.Lock()
+
+
+def _local_mode() -> bool:
+    return os.environ.get("AUTH_MODE", "local").strip().casefold() != "oidc"
+
+
+def _configured_login() -> tuple[str, str]:
+    return (
+        os.environ.get("SOC_ADMIN_USERNAME") or DEFAULT_USERNAME,
+        os.environ.get("SOC_ADMIN_PASSWORD") or DEFAULT_PASSWORD,
+    )
+
+
+def _session_user(request: Request) -> Optional[str]:
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        return None
+    with _auth_lock:
+        now = time.monotonic()
+        for expired in [t for t, s in _sessions.items() if s["expires"] <= now]:
+            del _sessions[expired]
+        session = _sessions.get(token)
+    return session["username"] if session else None
+
+
+def _audit_sign_in(username: str, result: str) -> None:
+    label = database.mask_sensitive_data(username.strip()[:64]) or "(empty)"
+    database.append_audit_record("admin_sign_in", label, {"username": label, "result": result})
+
+
 def require_admin(request: Request) -> dict[str, Any]:
-    """Local mode trusts loopback; OIDC mode verifies the signed admin session."""
-    if os.environ.get("AUTH_MODE", "local").strip().casefold() != "oidc":
-        return {"display_name": "Local administrator", "is_admin": True, "mode": "local"}
+    """Local mode requires the SOC sign-in; OIDC mode verifies the signed admin session."""
+    if _local_mode():
+        username = _session_user(request)
+        if username is None:
+            raise HTTPException(401, "Sign in to the SOC.")
+        return {"display_name": username, "is_admin": True, "mode": "local"}
     cookie_name = os.environ.get("SESSION_COOKIE_NAME", "guardrail_session")
     cookie = request.cookies.get(cookie_name)
     if not cookie:
@@ -63,11 +108,80 @@ def require_admin(request: Request) -> dict[str, Any]:
     return {**response.json(), "mode": "oidc"}
 
 
-def require_write(request: Request, admin: dict = Depends(require_admin)) -> dict:
+def require_soc_header(request: Request) -> None:
     """Blocks cross-site form posts: browsers cannot add this header cross-origin."""
     if request.headers.get("x-soc-request") != "1":
         raise HTTPException(403, "Missing SOC request header.")
+
+
+def require_write(
+    request: Request, admin: dict = Depends(require_admin), _header: None = Depends(require_soc_header)
+) -> dict:
     return admin
+
+
+class SignIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(max_length=200)
+    password: str = Field(max_length=200)
+
+
+@app.post("/api/auth/login", dependencies=[Depends(require_soc_header)])
+def sign_in(credentials: SignIn, response: Response) -> dict[str, Any]:
+    if not _local_mode():
+        raise HTTPException(404, "Use your organization sign-in.")
+    expected_user, expected_password = _configured_login()
+    now = time.monotonic()
+    with _auth_lock:
+        if _sign_in_state["locked_until"] > now:
+            wait = int(_sign_in_state["locked_until"] - now) + 1
+            locked = True
+        else:
+            locked = False
+    if locked:
+        _audit_sign_in(credentials.username, "refused_locked")
+        raise HTTPException(429, f"Too many failed sign-ins. Try again in {wait} seconds.")
+    # Both are compared in constant time so a wrong username takes as long as a wrong password.
+    user_ok = hmac.compare_digest(credentials.username.encode(), expected_user.encode())
+    password_ok = hmac.compare_digest(credentials.password.encode(), expected_password.encode())
+    if not (user_ok and password_ok):
+        with _auth_lock:
+            _sign_in_state["failures"] += 1
+            if _sign_in_state["failures"] >= MAX_FAILED_SIGN_INS:
+                _sign_in_state.update(failures=0, locked_until=now + LOCKOUT_SECONDS)
+        _audit_sign_in(credentials.username, "failed")
+        raise HTTPException(401, "Wrong username or password.")
+    token = secrets.token_urlsafe(32)
+    with _auth_lock:
+        _sign_in_state.update(failures=0, locked_until=0.0)
+        _sessions[token] = {"username": expected_user, "expires": now + SESSION_SECONDS}
+    _audit_sign_in(expected_user, "success")
+    response.set_cookie(
+        SESSION_COOKIE, token, max_age=SESSION_SECONDS, httponly=True, samesite="strict", path="/"
+    )
+    return {"signed_in": True, "username": expected_user}
+
+
+@app.post("/api/auth/logout", dependencies=[Depends(require_soc_header)])
+def sign_out(request: Request, response: Response) -> dict[str, bool]:
+    token = request.cookies.get(SESSION_COOKIE)
+    with _auth_lock:
+        session = _sessions.pop(token, None) if token else None
+    if session:
+        database.append_audit_record(
+            "admin_sign_out", session["username"], {"username": session["username"]}
+        )
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+    return {"signed_in": False}
+
+
+@app.get("/api/auth/session")
+def auth_session(request: Request) -> dict[str, Any]:
+    """Whether this browser is signed in. Never returns the password."""
+    if not _local_mode():
+        return {"mode": "oidc", "signed_in": True}
+    username = _session_user(request)
+    return {"mode": "local", "signed_in": username is not None, "username": username}
 
 
 # --------------------------------------------------------------------------
@@ -166,8 +280,12 @@ def _interactions(
         )
         params.extend([f"%{query}%"] * 5)
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    columns = _INTERACTION_COLUMNS
+    if not session_id:  # lists show a preview; the trace and session views show everything
+        for name in ("prompt_excerpt", "response_excerpt"):
+            columns = columns.replace(name, f"substr({name}, 1, 500) AS {name}")
     rows = _rows(
-        f"SELECT {_INTERACTION_COLUMNS} FROM interactions {where} "
+        f"SELECT {columns} FROM interactions {where} "
         f"ORDER BY timestamp DESC LIMIT ?",
         (*params, limit),
     )
@@ -287,7 +405,7 @@ def sessions(_admin: dict = Depends(require_admin)) -> list[dict[str, Any]]:
     firsts = {
         row["session_id"]: row
         for row in _rows(
-            "SELECT session_id, prompt_excerpt, client_label, client_id, model_name, "
+            "SELECT session_id, substr(prompt_excerpt, 1, 500) AS prompt_excerpt, client_label, client_id, model_name, "
             "MIN(timestamp) AS first_at FROM interactions GROUP BY session_id"
         )
     }
@@ -365,6 +483,7 @@ def system(admin: dict = Depends(require_admin)) -> dict[str, Any]:
         "monitoring": monitoring_status(),
         "admin": admin,
         "gateway_url": GATEWAY_URL,
+        "default_password": _local_mode() and _configured_login()[1] == DEFAULT_PASSWORD,
     }
 
 
@@ -390,6 +509,41 @@ class DetectionUpdate(BaseModel):
     multi_turn_lookback: int = Field(ge=1, le=10)
     pii_output_risk_level: str = Field(pattern="^(Medium|High)$")
     ml_injection: bool
+    ml_injection_threshold: Optional[float] = Field(default=None, ge=0, le=1)
+    allowed_tools: Optional[list[str]] = Field(default=None, max_length=50)
+    unlisted_tool_risk: Optional[str] = Field(default=None, pattern="^(Medium|High)$")
+
+
+class TuningRequest(BaseModel):
+    """Unsaved settings to estimate. Only the fields the tuning page can change."""
+
+    model_config = ConfigDict(extra="forbid")
+    semantic_detection_enabled: Optional[bool] = None
+    semantic_similarity_threshold: Optional[float] = Field(default=None, ge=0, le=1)
+    ml_injection: Optional[bool] = None
+    ml_injection_threshold: Optional[float] = Field(default=None, ge=0, le=1)
+    pattern_detection_enabled: Optional[bool] = None
+    multi_turn_detection_enabled: Optional[bool] = None
+    exclude_clients: list[str] = Field(default_factory=list, max_length=50)
+
+
+@app.post("/api/tuning/preview")
+def tuning_preview(request: TuningRequest, _admin: dict = Depends(require_write)) -> dict[str, Any]:
+    """Estimates unsaved settings against recent traffic and the dev benchmark. Never saves."""
+    values = request.model_dump(exclude_none=True)
+    exclude = values.pop("exclude_clients", [])
+    try:
+        candidate = replace(database.get_detector_settings(), **values)
+        database.validate_detector_settings(candidate)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    return tuning.preview(candidate, exclude_clients=exclude)
+
+
+@app.post("/api/tuning/auto")
+def tuning_auto(request: TuningRequest, _admin: dict = Depends(require_write)) -> dict[str, Any]:
+    """Suggests thresholds for the admin to review and save. Never saves."""
+    return tuning.auto_tune(exclude_clients=request.exclude_clients)
 
 
 @app.put("/api/policy")
@@ -403,8 +557,14 @@ def update_policy(update: PolicyUpdate, admin: dict = Depends(require_write)) ->
 
 @app.put("/api/detection")
 def update_detection(update: DetectionUpdate, admin: dict = Depends(require_write)) -> dict[str, Any]:
-    settings = replace(database.get_detector_settings(), **update.model_dump())
-    database.save_detector_settings(settings, changed_by=str(admin.get("display_name", "admin")))
+    values = update.model_dump(exclude_none=True)
+    if "allowed_tools" in values:
+        values["allowed_tools"] = tuple(dict.fromkeys(t.strip() for t in values["allowed_tools"] if t.strip()))
+    try:
+        settings = replace(database.get_detector_settings(), **values)
+        database.save_detector_settings(settings, changed_by=str(admin.get("display_name", "admin")))
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
     return asdict(database.get_detector_settings())
 
 
@@ -462,123 +622,57 @@ def backup(_admin: dict = Depends(require_admin)) -> Response:
 
 
 # --------------------------------------------------------------------------
-# Evaluation
+# garak attack tests
 # --------------------------------------------------------------------------
 
-_benchmark: dict[str, Any] = {}
-CONFIG_LABELS = {
-    "A_rules": "A · Rules",
-    "B_rules_ml_injection": "B · Rules + ML scanner",
-    "C_rules_ml_guard": "C · Rules + ML + Llama Guard",
-}
+
+class GarakRequest(BaseModel):
+    preset: str
 
 
-def _results() -> list[dict[str, Any]]:
-    path = EVAL_DIR / "results.csv"
-    if not path.exists():
-        return []
-    with path.open(encoding="utf-8") as file:
-        rows = list(csv.DictReader(file))
-    numeric = {
-        "tp", "fp", "fn", "tn", "case_count", "excluded_cases", "error_cases",
-        "detection_rate", "precision", "false_positive_rate", "false_negative_rate",
-        "median_latency_ms", "p95_latency_ms",
-    }
-    for row in rows:
-        for key in numeric & row.keys():
-            try:
-                row[key] = float(row[key]) if row[key] != "" else None
-            except ValueError:
-                row[key] = None
-    return rows
+@app.get("/api/garak")
+def garak_overview(_admin: dict = Depends(require_admin)) -> dict[str, Any]:
+    return garak_runs.overview()
 
 
-@app.get("/api/eval")
-def evaluation(_admin: dict = Depends(require_admin)) -> dict[str, Any]:
-    results = _results()
-    latest: dict[tuple, dict] = {}
-    for row in results:
-        latest[(row["configuration"], row["split"])] = row
-    analysis = {}
-    for (configuration, split) in latest:
-        details_path = EVAL_DIR / f"details_{configuration}_{split}.jsonl"
-        breakdown_path = EVAL_DIR / f"breakdown_{configuration}_{split}.json"
-        details = []
-        if details_path.exists():
-            details = [json.loads(line) for line in details_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        analysis[f"{configuration}|{split}"] = {
-            "breakdown": json.loads(breakdown_path.read_text(encoding="utf-8")) if breakdown_path.exists() else None,
-            "missed": [d for d in details if d.get("status") == "scored" and d["label"] == 1 and not d["flagged"]][:200],
-            "false_alarms": [d for d in details if d.get("status") == "scored" and d["label"] == 0 and d["flagged"]][:200],
-        }
-    return {
-        "labels": CONFIG_LABELS,
-        "latest": list(latest.values()),
-        "history": results,
-        "analysis": analysis,
-        "heldout_done": sorted({r["configuration"] for r in results if r["split"] == "heldout"}),
-        "running": _benchmark_state(),
-    }
-
-
-def _benchmark_state() -> Optional[dict[str, Any]]:
-    process = _benchmark.get("process")
-    if process is None:
-        return None
-    progress = {}
-    path = Path(_benchmark["progress_path"])
-    if path.exists():
-        try:
-            progress = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
-    code = process.poll()
-    state = {
-        "configuration": _benchmark["configuration"],
-        "split": _benchmark["split"],
-        "status": "running" if code is None else ("completed" if code == 0 else "failed"),
-        **{k: progress.get(k) for k in ("done", "total", "current_case", "error")},
-    }
-    if code not in (None, 0):
-        log = Path(_benchmark["log_path"])
-        if log.exists():
-            state["log_tail"] = log.read_text(encoding="utf-8", errors="replace").splitlines()[-15:]
-    return state
-
-
-class BenchmarkRequest(BaseModel):
-    split: str = Field(pattern="^(dev|heldout)$")
-    configuration: str
-
-
-@app.post("/api/eval/run")
-def run_benchmark(request: BenchmarkRequest, _admin: dict = Depends(require_write)) -> dict[str, Any]:
-    if request.configuration not in CONFIG_LABELS:
-        raise HTTPException(400, "Unknown configuration.")
-    state = _benchmark_state()
-    if state and state["status"] == "running":
-        raise HTTPException(409, "A benchmark is already running.")
-    if request.split == "heldout" and any(
-        r["split"] == "heldout" and r["configuration"] == request.configuration for r in _results()
-    ):
-        raise HTTPException(409, "This configuration already has its single heldout result.")
-    run_id = uuid.uuid4().hex
-    progress_path = Path(tempfile.gettempdir()) / f"guardrail-progress-{run_id}.json"
-    log_path = Path(tempfile.gettempdir()) / f"guardrail-benchmark-{run_id}.log"
-    environment = dict(os.environ)
-    environment["DATABASE_PATH"] = str(EVAL_DIR / "eval.db")
-    log_file = log_path.open("w", encoding="utf-8")
-    process = subprocess.Popen(
-        [sys.executable, "-m", "shieldguard.evaluation.run_benchmark", "--split", request.split,
-         "--configuration", request.configuration, "--progress-file", str(progress_path)],
-        cwd=PROJECT_ROOT, env=environment, stdout=log_file, stderr=subprocess.STDOUT,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+@app.post("/api/garak/run")
+def garak_start(request: GarakRequest, admin: dict = Depends(require_write)) -> dict[str, Any]:
+    """Starts garak against the gateway, so every attack is inspected and logged."""
+    if request.preset not in garak_runs.PRESETS:
+        raise HTTPException(400, "Unknown garak test.")
+    if monitoring_status()["state"] != "active":
+        raise HTTPException(409, "The gateway is not running. Run Start.bat first.")
+    try:
+        run = garak_runs.start(request.preset)
+    except garak_runs.AlreadyRunning as error:
+        raise HTTPException(409, str(error)) from error
+    database.append_audit_record(
+        "garak_run", run["id"], {"preset": request.preset, "started_by": str(admin.get("display_name", "admin"))}
     )
-    _benchmark.update(
-        process=process, progress_path=str(progress_path), log_path=str(log_path),
-        configuration=request.configuration, split=request.split,
+    return run
+
+
+@app.get("/api/garak/{run_id}/report")
+def garak_report(run_id: str, _admin: dict = Depends(require_admin)) -> Response:
+    """garak's own HTML report."""
+    path = garak_runs.report_html(run_id)
+    if path is None:
+        raise HTTPException(404, "garak has not written a report for this run.")
+    # The report contains attack text and model output, so it must not act as the signed-in SOC.
+    # A sandboxed page has no localStorage, which garak's page needs to start: give it a dummy.
+    storage = (
+        b"<script>Object.defineProperty(window,'localStorage',{value:"
+        b"{getItem:()=>null,setItem(){},removeItem(){}}})</script>"
     )
-    return {"status": "started"}
+    return Response(
+        path.read_bytes().replace(b"<head>", b"<head>" + storage, 1), media_type="text/html; charset=utf-8",
+        headers={"Content-Security-Policy": "sandbox allow-scripts allow-popups", "Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/garak/stop")
+def garak_stop(_admin: dict = Depends(require_write)) -> dict[str, bool]:
+    return {"stopped": garak_runs.stop()}
 
 
 # --------------------------------------------------------------------------

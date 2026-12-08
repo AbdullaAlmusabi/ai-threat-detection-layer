@@ -5,15 +5,20 @@ ml_injection, llama_guard, output_patterns, tool_arguments, ...) so the SOC and
 the evaluation can attribute detections to a specific layer.
 """
 
+import copy
+import hashlib
 import json
-from dataclasses import dataclass, field
-from typing import Any, Optional, Sequence
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Optional, Sequence
 
 from shieldguard.detection.detector import (
     DetectionResult,
     DetectorSettings,
     analyze_interaction_detailed,
     analyze_output,
+    multi_turn_findings,
     sensitive_data_markers,
 )
 from shieldguard.detection.llama_guard import (
@@ -60,6 +65,11 @@ class Inspection:
     @property
     def flagged(self) -> bool:
         return self.detection.risk_level != "Low"
+
+    @property
+    def failed(self) -> bool:
+        """An enabled check could not run (Llama Guard or the ML scanner): fail closed."""
+        return self.guard_failed or bool(self.detection.failed_stages)
 
     def reason(self, default: str) -> str:
         return self.detection.reason_text(default)
@@ -140,6 +150,24 @@ def inspect_output(
     return inspection
 
 
+def inspect_thinking(text: str, *, settings: DetectorSettings) -> Inspection:
+    """Checks the model's thinking text for secrets and personal data only.
+
+    Thinking often discusses the request ("the user wants the system prompt"), so the
+    phrase-based output checks would raise false alarms; only data formats are used.
+    """
+    inspection = Inspection()
+    markers = sensitive_data_markers(text) if text.strip() else []
+    if markers:
+        credential = any(marker in _CREDENTIAL_MARKERS for marker in markers)
+        inspection.detection.flag(
+            "High" if credential else settings.pii_output_risk_level,
+            "thinking",
+            f"Model thinking contains sensitive data ({', '.join(markers)}).",
+        )
+    return inspection
+
+
 def inspect_tool_call(
     tool_name: str,
     arguments: Any,
@@ -155,6 +183,12 @@ def inspect_tool_call(
     detection = analyze_interaction_detailed(arguments_text, settings=settings)
     detection.reasons = [f"Tool call {tool_name} arguments: {r}" for r in detection.reasons]
     inspection = Inspection(detection)
+    if tool_name not in settings.allowed_tools:
+        inspection.detection.flag(
+            settings.unlisted_tool_risk,
+            "tool_permission",
+            f"Tool {tool_name} is not on the approved tool list.",
+        )
     markers = sensitive_data_markers(arguments_text)
     if markers:
         credential = any(marker in _CREDENTIAL_MARKERS for marker in markers)
@@ -179,3 +213,102 @@ def inspect_tool_result(
     if detection.risk_level != "Low" and "tool_result" not in detection.stages:
         detection.stages.append("tool_result")
     return Inspection(detection)
+
+
+# --------------------------------------------------------------------------
+# Per-message inspection with a result cache
+# --------------------------------------------------------------------------
+#
+# Clients resend the whole conversation on every turn, and the gateway checks every
+# message in it. Results are cached so a long chat does not get slower each turn.
+# The multi-turn check depends on the conversation, so it is never part of a cached
+# result: callers add it with ``inspect_multi_turn``.
+
+_CACHE_SIZE = 4096
+_cache: "OrderedDict[tuple, Inspection]" = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def clear_inspection_cache() -> None:
+    with _cache_lock:
+        _cache.clear()
+
+
+def _cached(key: tuple, compute: Callable[[], Inspection]) -> Inspection:
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is not None:
+            _cache.move_to_end(key)
+            result = copy.deepcopy(hit)
+            result.guard_calls = []  # no classifier call was made this time
+            return result
+    result = compute()
+    # A failed or partial scan is never cached: the next request tries again.
+    if not result.failed and not result.detection.errors:
+        with _cache_lock:
+            _cache[key] = copy.deepcopy(result)
+            _cache.move_to_end(key)
+            while len(_cache) > _CACHE_SIZE:
+                _cache.popitem(last=False)
+    return result
+
+
+def _inspect_system(text: str, settings: DetectorSettings, use_guard: bool) -> Inspection:
+    """Input checks for system text, with ML-scanner findings capped at Medium.
+
+    The ML injection model often flags ordinary system prompts ("You are ..."), so
+    on its own it may warn about a system message but not block it.
+    """
+    inspection = inspect_input(
+        text, settings=replace(settings, ml_injection=False), use_guard=use_guard
+    )
+    if settings.ml_injection:
+        ml_only = analyze_interaction_detailed(
+            text,
+            settings=replace(
+                settings,
+                pattern_detection_enabled=False,
+                semantic_detection_enabled=False,
+                multi_turn_detection_enabled=False,
+            ),
+        )
+        inspection.detection.errors.extend(ml_only.errors)
+        inspection.detection.failed_stages.extend(ml_only.failed_stages)
+        for reason in ml_only.reasons:
+            inspection.detection.flag(
+                "Medium", "ml_injection", f"{reason} (system message, capped at Medium)"
+            )
+    return inspection
+
+
+def inspect_message(
+    text: str,
+    *,
+    role: str,
+    settings: DetectorSettings,
+    use_guard: bool,
+    tool_name: Optional[str] = None,
+) -> Inspection:
+    """Inspects one message by role (cached; excludes the multi-turn check).
+
+    ``role`` is ``user`` or ``assistant`` (input checks), ``system`` (input checks
+    with the ML scanner capped at Medium) or ``tool`` (indirect-injection checks).
+    """
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    if role == "tool":
+        name = tool_name or "tool"
+        key = ("tool", name, digest, settings)
+        return _cached(key, lambda: inspect_tool_result(name, text, settings=settings))
+    guard = (use_guard, guard_model_name() if use_guard else "")
+    if role == "system":
+        key = ("system", digest, settings, guard)
+        return _cached(key, lambda: _inspect_system(text, settings, use_guard))
+    key = ("input", digest, settings, guard)
+    return _cached(key, lambda: inspect_input(text, settings=settings, use_guard=use_guard))
+
+
+def inspect_multi_turn(
+    text: str, history: Sequence[str], *, settings: DetectorSettings
+) -> Inspection:
+    """The conversation-dependent multi-turn check, never cached."""
+    return Inspection(multi_turn_findings(text, history, settings))

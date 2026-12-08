@@ -318,6 +318,8 @@ tr.flash { animation: flash 2.4s ease-out; }
 .step-title { font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 28px; }
 .step-body { color: var(--text-2); font-size: 13px; margin-top: 2px; }
 .step-body .quote { margin-top: 8px; padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto; }
+.step-body .quote.tall { max-height: 460px; }
+.step-body .quote-label { margin-top: 10px; font-size: 12px; font-weight: 600; color: var(--text-2); }
 .step-body .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 
 /* ---------- policy ---------- */
@@ -374,3 +376,32 @@ tr.flash { animation: flash 2.4s ease-out; }
   .search { min-width: 0; width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* ---------------------------------------------------------------- sign-in */
+.login-screen { min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+.login-card { width: 100%; max-width: 380px; padding: 28px; display: flex; flex-direction: column; gap: 14px; }
+.login-card h1 { margin: 10px 0 0; font-size: 22px; letter-spacing: -.01em; }
+.login-sub { margin: -8px 0 4px; color: var(--text-2); }
+.login-field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.login-field input {
+  padding: 9px 12px; border-radius: 10px; font-size: 14px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border-strong);
+}
+.login-field input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.login-error {
+  padding: 9px 12px; border-radius: 10px; font-size: 13px;
+  background: var(--critical-soft); color: var(--critical);
+}
+.login-submit { justify-content: center; padding: 10px 14px; }
+
+/* ---------------------------------------------------------------- detection tuning */
+.tuning-meter { position: relative; height: 12px; border-radius: 6px; background: var(--surface-3); margin-top: 6px; }
+.tuning-band { position: absolute; top: 0; bottom: 0; border-radius: 6px; background: rgba(46, 170, 110, .3); }
+.tuning-mark { position: absolute; top: -4px; width: 4px; height: 20px; border-radius: 2px; transform: translateX(-2px); transition: left .2s; }
+.tuning-scale { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); margin-top: 6px; }
+.tuning-clients { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-size: 13px; }
+.tuning-clients label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+
+/* garak terminal output */
+#g-log summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-2); }
+.garak-log { margin: 8px 0 0; padding: 12px; max-height: 300px; overflow: auto; border-radius: 10px; background: #0b0f17; color: #d6deec; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-word; }

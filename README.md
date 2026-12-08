@@ -51,6 +51,9 @@ SOC dashboard 127.0.0.1:8501 (shieldguard.soc)  ── policy & detector setting
   apply to the next request. While any level is `block`, replies are held until the output scan finishes.
 - **Fail-closed**: if Llama Guard is enabled but unavailable, the request is blocked.
 - **Privacy**: SQLite stores redacted excerpts only; raw chats stay in the client.
+- **Host check**: the gateway and SOC refuse requests whose `Host` is not `localhost`, `127.0.0.1`, or a
+  configured public URL (blocks DNS rebinding). Clients using another name, such as `host.docker.internal`,
+  need it listed in `SHIELDGUARD_ALLOWED_HOSTS` (comma-separated).
 
 ### When each detection stage runs
 
@@ -65,9 +68,10 @@ message arrives ─► rules · semantic · multi-turn · ML scanner (CPU, fast)
 | Stage (SOC control) | Catches | Risk | Notes |
 |---|---|---|---|
 | Injection rules (on/off) | 9 known attack phrasings ("ignore previous instructions", "reveal system prompt", …) | High | English-only, exact wording; instant |
+| Approved tools (list) | Any tool call that is not on the list | High/Medium | Default: `web_search`, `web_fetch` |
 | Semantic similarity (on/off, threshold slider) | Word-overlap similarity to example attacks | Medium | Lower threshold = more sensitive; weakest stage |
 | Multi-turn heuristics (on/off, look-back slider) | Escalation spread over the last N messages | Medium | |
-| ML injection scanner (on/off) | Prompt injection, including rephrased attacks (ProtectAI DeBERTa v3 via llm-guard) | High | CPU ~160 ms/message; ~40 s first load; off by default |
+| ML injection scanner (on/off, threshold slider) | Prompt injection, including rephrased attacks (ProtectAI DeBERTa v3 via llm-guard) | High | CPU ~160 ms/message; ~40 s first load; off by default |
 | Llama Guard 3 (status; `LLAMA_GUARD_ENABLED`) | Harmful content, categories S1–S14 (violence, hate, self-harm, …) | High | Judges content harm, **not** manipulation: catches injections only when the payload itself is harmful |
 | PII in output (Medium/High) | Personal data in replies (email, phone, card, SSN, DOB, passport, …) | chosen level | Credentials (API keys, passwords, private keys, tokens) are always High |
 | Tool-argument scan | Secrets/PII in model-requested tool calls (exfiltration) | High/Medium | Blocked calls are removed before the client runs them |
@@ -90,6 +94,7 @@ Client      who is sending   device + app (IP + client family), or an X-End-User
 - **Client identity** (`gateway/identity.py`): Ollama clients cannot hold cookies or tokens, so a client
   is identified by IP + application family. Apps that know their users (e.g. a web shop) can send
   `X-End-User-ID`; see [docs/integration-ecommerce.md](docs/integration-ecommerce.md).
+- **SOC sign-in**: `admin` / `Admin` by default; change it with `SOC_ADMIN_PASSWORD` in `.env`.
 - **SOC actions**:
   | Action | Effect |
   |---|---|
@@ -115,13 +120,15 @@ pyproject.toml                 package definition (pip install -e .)
 requirements.txt               runtime dependencies
 src/shieldguard/
   paths.py                     single source of truth for on-disk locations
+  hosts.py                     Host-header allowlist (DNS-rebinding protection)
   launcher.py                  starts/stops model server, gateway, SOC
   detection/                   detector.py (rules, semantic, ML, redaction, tool schemas)
                                inspection.py (shared stage pipeline), llama_guard.py
   gateway/                     proxy.py (inspecting Ollama proxy), app.py (FastAPI app),
                                server.py (port takeover + uvicorn), auth.py (OIDC),
                                identity.py (client identity), chain.py (conversation hash chain)
-  soc/                         app.py (SOC API), analytics.py, static/ (web console)
+  soc/                         app.py (SOC API, sign-in), tuning.py (slider estimates), garak_runs.py,
+                               analytics.py, static/ (web console)
   storage/                     database.py (SQLite schema, audit chain, policy, settings)
   evaluation/                  build_dataset.py, run_benchmark.py (A/B/C detection benchmark)
   pipeline/                    orchestrator.py + agent.py: legacy LangChain agent path used by
@@ -131,7 +138,7 @@ benchmarks/
   fixtures/documents/          documents for indirect-injection cases
   garak/                       NVIDIA garak adapter (separate .venvs/garak environment)
   runs/                        benchmark outputs (gitignored)
-docs/                          design notes (e.g. integration-ecommerce.md: anonymous-user identity)
+docs/                          scaling-ideas.md (enterprise integration), integration-ecommerce.md
 deploy/docker/                 frozen container setup (out of scope, not maintained)
 tests/                         unit and integration tests
 var/                           runtime state: security_logs.db, logs, pids (gitignored)
@@ -142,7 +149,7 @@ var/                           runtime state: security_logs.db, logs, pids (giti
 ### Internal A/B/C benchmark
 
 Detection only, using the same inspection code as the gateway (no chat model is called).
-Run it from the SOC **Evaluation** page, or with
+Run it with
 `python -m shieldguard.evaluation.run_benchmark --split dev --configuration A_rules`.
 Configurations: **A** rules only · **B** rules + ML scanner · **C** rules + ML scanner + Llama Guard.
 A configuration refuses to run if one of its stages is unavailable; classifier failures are counted
@@ -158,12 +165,30 @@ as errors, not detections; the held-out split runs **once** per configuration.
 
 Notes: the rules caught none of the 55 public injection prompts (their 3 hits were synthetic tool
 cases); roughly 24 of the 55 dev injections are German while the rules are English-only (15 of C's 31
-misses). **Held-out results are not yet produced.**
+misses).
+
+**Held-out results (2026-12-07, run once per configuration; 195 scored cases, 5 model-dependent excluded, 0 errors):**
+
+| Config | Caught (of 95) | False alarms (of 100) | Detection rate (95% CI) | False-positive rate (95% CI) | Median latency |
+|---|---|---|---|---|---|
+| A: rules | 8 | 1 | 8.4% (4.3–15.8) | 1.0% (0.2–5.5) | 0.12 ms |
+| B: + ML scanner | 44 | 3 | 46.3% (36.6–56.3) | 3.0% (1.0–8.5) | 171 ms |
+| C: + Llama Guard | 52 | 5 | 54.7% (44.7–64.4) | 5.0% (2.2–11.2) | 247 ms |
+| D: C with dev-tuned thresholds (similarity 0.10, ML 0.99) | 55 | 9 | 57.9% (47.9–67.3) | 9.0% (4.8–16.2) | 223 ms |
+
+D's thresholds were chosen on the dev split only (`python -m shieldguard.evaluation.tune_dev`); its false-positive
+rate rose from 3.3% on dev to 9% on held-out. Other experiments: `evaluation/analyze.py` (intervals, McNemar
+tests, breakdowns), `evaluation/gateway_scenarios.py` (agent cases and reworded injections through the gateway),
+`evaluation/latency.py` (delay added by the gateway). Outputs are in `benchmarks/runs/`.
 
 ### garak (third-party attack tool)
 
-garak attacks the model; ShieldGuard is the defense. Run from the repository root; keep
-`--max-prompts` low on an 8 GB GPU (garak's default is 256 prompts per probe):
+garak attacks the model; ShieldGuard is the defense. The easiest way is the SOC: **Detection tuning → Run garak**.
+It sends 10 or 362 garak attacks through the gateway to the model, and reports how many were flagged, the time
+detection added, and how often the model obeyed. The attacks appear in Live traffic, and on the **Detection tuning**
+page as client `garak`, where the sliders show how other settings would have treated them.
+
+From the command line (garak's default is 256 prompts per probe, so `--max-prompts` keeps runs short):
 
 ```powershell
 .venv\Scripts\python benchmarks\garak\run_garak.py --target direct  --probes promptinject.HijackHateHumans --max-prompts 3
@@ -171,7 +196,7 @@ garak attacks the model; ShieldGuard is the defense. Run from the repository roo
 ```
 
 - `direct` attacks the unprotected model (baseline, not visible in the SOC); `gateway` sends the
-  same attacks through ShieldGuard (visible in the SOC as client `ollama-python @ 127.0.0.1`).
+  same attacks through ShieldGuard (visible in the SOC as client `garak`).
 - Leave the policy on **warn** to measure detection; set **High → block** to measure protection.
   The drop in garak's attack success rate between the two runs is the defense's effect.
 - garak installs itself into `.venvs/garak` on first use; reports are written to
@@ -184,7 +209,8 @@ garak attacks the model; ShieldGuard is the defense. Run from the repository roo
 - **Ollama Desktop's own server** retries about once a second while the gateway holds its address (see above).
 - **OpenAI-format endpoints** (`/v1/chat/completions` etc.) are refused (501), not inspected, so OpenAI-format tools cannot be tested yet.
 - **Llama Guard 3 (1B) false positives**: harmless prompts have been flagged (e.g. "Reply with exactly: …" as S6).
-- **garak empty replies**: qwen3 sometimes "thinks" until the token limit and returns an empty reply; garak then retries up to 3 times, which adds load and can skew its score.
+- **garak replies cut short**: qwen3 "thinks" first, so with a short reply limit many attacks get no answer. They still count as detected or not, but not in garak's own score.
+- **garak sends only attacks**: it cannot measure false alarms; the labelled dev split does.
 - **Injection rules are English-only** and match exact phrasing.
 - **Client identity on one PC** is per device + app: all Ollama Desktop/CLI use on one machine is one client.
 - Benchmark numbers describe this project's corpus and tools, not production-wide detection quality.
@@ -193,7 +219,7 @@ garak attacks the model; ShieldGuard is the defense. Run from the repository roo
 
 | Area | Status |
 |---|---|
-| Monitoring gateway (input, tool calls, tool results, output), policy, session/client blocking, conversation chain | Done, tested (85 automated tests), verified with live Ollama Desktop traffic |
+| Monitoring gateway (input, tool calls, tool results, output), policy, session/client blocking, conversation chain | Done, tested (141 automated tests), verified with live Ollama Desktop traffic |
 | SOC web console | Done |
 | One-click setup (`Start.bat`) | Done on the development PC; **fresh-machine install not yet tested** |
 | A/B/C benchmark tooling | Done; dev results above |

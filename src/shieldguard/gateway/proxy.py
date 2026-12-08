@@ -48,16 +48,30 @@ from shieldguard.storage.database import (
     update_interaction_risk,
 )
 from shieldguard.detection.detector import DetectorSettings, max_risk
-from shieldguard.gateway.chain import check_history, record as record_chain, record_reply, visible_conversation
+from shieldguard.gateway.chain import (
+    check_history,
+    record as record_chain,
+    record_reply,
+    visible_conversation,
+    visible_indices,
+)
 from shieldguard.gateway.identity import ClientIdentity, resolve_client
 from shieldguard.detection.inspection import (
     Inspection,
-    inspect_input,
+    inspect_message,
+    inspect_multi_turn,
     inspect_output,
+    inspect_thinking,
     inspect_tool_call,
-    inspect_tool_result,
 )
 from shieldguard.detection.llama_guard import guard_enabled
+from shieldguard.gateway.requests import (
+    GENERATE_TEXT_FIELDS,
+    RequestRejected,
+    encode,
+    is_model_load,
+    parse_request,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -113,6 +127,16 @@ def _forward_headers(headers: Any) -> dict[str, str]:
     return {
         key: value for key, value in headers.items() if key.lower() not in _HOP_BY_HOP
     }
+
+
+def _reencoded_headers(headers: Any) -> dict[str, str]:
+    """Headers for a body the gateway parsed and re-encoded as plain JSON."""
+    forwarded = {
+        key: value for key, value in _forward_headers(headers).items()
+        if key.lower() not in ("content-encoding", "content-type")
+    }
+    forwarded["Content-Type"] = "application/json"
+    return forwarded
 
 
 def client_label(request: Request) -> str:
@@ -177,7 +201,8 @@ class Accumulator:
     """Collects streamed response content without storing raw text on disk."""
 
     content: list[str] = field(default_factory=list)
-    thinking_chars: int = 0
+    # The model's reasoning: scanned for secrets, and stored redacted for the SOC.
+    thinking: list[str] = field(default_factory=list)
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     final_chunk: Optional[dict[str, Any]] = None
     upstream_error: Optional[str] = None
@@ -187,6 +212,10 @@ class Accumulator:
     @property
     def text(self) -> str:
         return "".join(self.content)
+
+    @property
+    def thinking_text(self) -> str:
+        return "".join(self.thinking)
 
     @property
     def delivered_text(self) -> str:
@@ -209,12 +238,12 @@ class Accumulator:
             if isinstance(message.get("content"), str):
                 self.content.append(message["content"])
             if isinstance(message.get("thinking"), str):
-                self.thinking_chars += len(message["thinking"])
+                self.thinking.append(message["thinking"])
         else:
             if isinstance(chunk.get("response"), str):
                 self.content.append(chunk["response"])
             if isinstance(chunk.get("thinking"), str):
-                self.thinking_chars += len(chunk["thinking"])
+                self.thinking.append(chunk["thinking"])
         if chunk.get("done"):
             self.final_chunk = chunk
 
@@ -257,30 +286,89 @@ def _block_text(turn: Turn, what: str, reason: str) -> str:
     )
 
 
+@dataclass
+class _Scanned:
+    """One message checked for this request."""
+
+    index: int
+    role: str
+    text: str
+    inspection: Inspection
+    tool_name: Optional[str] = None
+    tool_arguments: dict[str, Any] = field(default_factory=dict)
+
+
+def _would_block(inspection: Inspection, policy: dict[str, str]) -> bool:
+    return inspection.failed or policy[inspection.risk_level] == "block"
+
+
+def _excerpt(scanned: list[_Scanned]) -> str:
+    """The prompt text shown in the SOC for everything inspected as new."""
+    if len(scanned) == 1 and scanned[0].role == "user":
+        return scanned[0].text
+    labels = {"user": "", "system": "[system] ", "assistant": "[assistant] "}
+    return "; ".join(
+        f"[tool result: {item.tool_name}] {item.text}" if item.role == "tool"
+        else f"{labels[item.role]}{item.text}"
+        for item in scanned
+    ) or "[empty request]"
+
+
+def _tool_calls_of(message: dict[str, Any]) -> list[dict[str, Any]]:
+    calls = message.get("tool_calls") or []
+    return [call for call in calls if isinstance(call, dict)]
+
+
+def _remove_blocked_history(
+    messages: list[dict[str, Any]], blocked: list[int], new_start: int
+) -> list[int]:
+    """Indexes to drop: each blocked message plus the replies after it, up to the next user message."""
+    removed: set[int] = set()
+    for index in blocked:
+        removed.add(index)
+        for following in range(index + 1, new_start):
+            role = messages[following].get("role")
+            if role == "user":
+                break
+            if role in ("assistant", "tool"):
+                removed.add(following)
+    return sorted(removed)
+
+
 def prepare_chat_turn(
     payload: dict[str, Any], client: ClientIdentity, display_label: str
 ) -> Optional[Turn]:
-    """Inspects the incoming side of a chat request and records the interaction."""
+    """Inspects every message of a chat request and records the interaction.
+
+    Messages after the last earlier assistant message are new, as is any history the
+    conversation chain cannot verify: their risk decides the action. Older messages
+    are checked too. One the policy would now block is removed from the request with
+    the replies that followed it, so it cannot reach the model by being resent; a
+    blocked system message refuses the whole request.
+
+    May replace ``payload["messages"]``: the caller forwards the payload afterwards.
+    """
+    started = time.perf_counter()  # before inspection, so logged times include it
     messages = payload.get("messages")
     if not isinstance(messages, list) or not messages:
         return None
-    messages = [message for message in messages if isinstance(message, dict)]
-    last_user = next(
-        (
-            index
-            for index in range(len(messages) - 1, -1, -1)
-            if messages[index].get("role") == "user"
-        ),
-        None,
+    last_user = max(
+        (index for index, message in enumerate(messages) if message.get("role") == "user"),
+        default=None,
     )
-    if last_user is None:
-        return None
+    chain_messages = messages[: last_user + 1] if last_user is not None else []
+    is_continuation = last_user is not None and last_user < len(messages) - 1
 
-    tail = messages[last_user + 1:]
-    is_continuation = bool(tail)
     client_blocked = touch_client(client.client_id, client.label, client.source_ip, client.app)
-    conversation = visible_conversation(messages[: last_user + 1])
+    conversation = visible_conversation(chain_messages)
     chain_result = check_history(client.client_id, conversation, is_continuation)
+    verified_positions = visible_indices(chain_messages)[: chain_result.verified]
+    verified_upto = verified_positions[-1] if verified_positions else -1
+    new_start = 1 + max(
+        (index for index, message in enumerate(messages[:-1]) if message.get("role") == "assistant"),
+        default=-1,
+    )
+
     session_id = chain_result.session_id or f"ollama-{uuid.uuid4()}"
     # "End session" only closes the record; it must not stop the user. A conversation
     # that continues after its session was ended gets a fresh, linked session.
@@ -293,73 +381,99 @@ def prepare_chat_turn(
     settings = get_detector_settings()
     use_guard = guard_enabled()
     policy = get_risk_policy()
-    user_message = messages[last_user]
-    user_text = _message_text(user_message)
+    history = get_conversation_history(session_id, settings.multi_turn_lookback)
+    enforcing = "block" in policy.values()
+
+    # Requested tool calls, so each tool result can be paired with its call.
+    requested: dict[int, tuple[str, dict[str, Any]]] = {}
+    calls: list[dict[str, Any]] = []
+    for index, message in enumerate(messages):
+        if message.get("role") == "assistant":
+            calls = _tool_calls_of(message)
+        elif message.get("role") == "tool":
+            call = calls.pop(0) if calls else {}
+            function = call.get("function") if isinstance(call.get("function"), dict) else {}
+            arguments = function.get("arguments")
+            name = str(message.get("tool_name") or function.get("name") or "tool")
+            requested[index] = (name, arguments if isinstance(arguments, dict) else {})
+
+    scanned: list[_Scanned] = []  # new or unverified: decides the action
+    blocked_history: list[int] = []
+    refusing_system = False
+    for index, message in enumerate(messages):
+        role = message["role"]
+        text = _message_text(message) if message.get("content") is not None else ""
+        is_new = index >= new_start or index > verified_upto
+        if role == "assistant" and not is_new:
+            continue  # a reply the conversation chain confirms the model produced
+        if not is_new and not (enforcing or role == "system"):
+            continue  # nothing an older message could change under this policy
+        name, arguments = requested.get(index, (None, {}))
+        inspection = inspect_message(
+            text, role=role, settings=settings, use_guard=use_guard, tool_name=name
+        )
+        if is_new:
+            if role == "user":
+                inspection.merge(inspect_multi_turn(text, history, settings=settings))
+                history = [*history, text]
+            scanned.append(_Scanned(index, role, text, inspection, name, arguments))
+        elif _would_block(inspection, policy):
+            if role == "system":
+                refusing_system = True
+                scanned.append(_Scanned(index, role, text, inspection))
+            else:
+                blocked_history.append(index)
+
+    removed = _remove_blocked_history(messages, blocked_history, new_start)
+    if removed:
+        payload["messages"] = [m for i, m in enumerate(messages) if i not in set(removed)]
+
+    inspection = Inspection()
+    for item in scanned:
+        inspection.merge(item.inspection)
+    chain_flags = Inspection()
+    if chain_result.tampered:
+        chain_flags.detection.flag("High", "history_integrity", chain_result.detail)
+        inspection.merge(chain_flags)
+    new_user = [item for item in scanned if item.role == "user"]
+    tool_results = [item for item in scanned if item.role == "tool"]
+    tool_continuation = messages[-1].get("role") == "tool"
+    # Name the tool result in the block notice when it alone caused the finding.
+    tool_caused = any(item.inspection.flagged for item in tool_results) and not any(
+        item.inspection.flagged for item in scanned if item.role != "tool"
+    ) and not chain_result.tampered
+
+    for item in new_user:
+        log_conversation_turn(
+            session_id=session_id,
+            turn_number=get_next_conversation_turn_number(session_id),
+            prompt_excerpt=item.text,
+        )
+        images = len(messages[item.index].get("images") or [])
+        if images:
+            inspection.detection.reasons.append(
+                f"{images} image(s) attached; image content is not inspected."
+            )
+
     turn = Turn(
         kind="chat",
         interaction_id=str(uuid.uuid4()),
         session_id=session_id,
         model=str(payload.get("model") or "unknown"),
-        prompt=user_text,
+        prompt=new_user[-1].text if new_user else " ".join(item.text for item in scanned),
         settings=settings,
         use_guard=use_guard,
         policy=policy,
         conversation=conversation,
         client_id=client.client_id,
         chain_hashes=chain_result.hashes,
+        started=started,
     )
 
-    tool_results: list[tuple[str, dict[str, Any], str]] = []
-    if is_continuation:
-        last_assistant = max(
-            (index for index, message in enumerate(tail) if message.get("role") == "assistant"),
-            default=-1,
-        )
-        requested = []
-        if last_assistant >= 0:
-            requested = tail[last_assistant].get("tool_calls") or []
-        for position, message in enumerate(
-            m for m in tail[last_assistant + 1:] if m.get("role") == "tool"
-        ):
-            call = requested[position] if position < len(requested) else {}
-            function = call.get("function") if isinstance(call, dict) else {}
-            function = function if isinstance(function, dict) else {}
-            name = str(message.get("tool_name") or function.get("name") or "tool")
-            arguments = function.get("arguments")
-            tool_results.append(
-                (name, arguments if isinstance(arguments, dict) else {}, _message_text(message))
-            )
-        inspection = Inspection()
-        for name, _arguments, text in tool_results:
-            inspection.merge(inspect_tool_result(name, text, settings=settings))
-        prompt_excerpt = "; ".join(
-            f"[tool result: {name}] {text}" for name, _a, text in tool_results
-        ) or "[tool continuation]"
-        source = "tool_result"
-    else:
-        history = get_conversation_history(session_id, settings.multi_turn_lookback)
-        inspection = inspect_input(
-            user_text, history=history, settings=settings, use_guard=use_guard
-        )
-        images = len(user_message.get("images") or [])
-        if images:
-            inspection.detection.reasons.append(
-                f"{images} image(s) attached; image content is not inspected."
-            )
-        log_conversation_turn(
-            session_id=session_id,
-            turn_number=get_next_conversation_turn_number(session_id),
-            prompt_excerpt=user_text,
-        )
-        prompt_excerpt = user_text
-        source = "input"
-
-    if chain_result.tampered:
-        inspection.detection.flag("High", "history_integrity", chain_result.detail)
     turn.risk_level = inspection.risk_level
     reason = inspection.reason(
         "Tool results inspected; no injection detected."
-        if is_continuation
+        if tool_continuation
         else "Normal interaction. No security violations detected."
     )
     if inspection.detection.errors:
@@ -367,7 +481,7 @@ def prepare_chat_turn(
     turn.reasons.append(reason)
     action = policy[turn.risk_level]
     blocked_session = is_session_blocked(session_id)
-    if inspection.guard_failed:
+    if inspection.failed or refusing_system:
         action = "block"
     if blocked_session:
         action = "block"
@@ -379,10 +493,10 @@ def prepare_chat_turn(
     log_interaction(
         interaction_id=turn.interaction_id,
         session_id=session_id,
-        prompt_excerpt=prompt_excerpt,
+        prompt_excerpt=_excerpt(scanned),
         risk_level=turn.risk_level,
         reason=reason,
-        tool_name=", ".join(name for name, _a, _t in tool_results) or None,
+        tool_name=", ".join(item.tool_name or "tool" for item in tool_results) or None,
         policy_action=action,
         outcome="processing",
         model_name=turn.model,
@@ -402,17 +516,36 @@ def prepare_chat_turn(
             {"previous_session": previous_session,
              "detail": "Conversation continued after its session was ended; new session opened."},
         )
+    if removed:
+        log_interaction_event(
+            turn.interaction_id,
+            "blocked_history_removed",
+            {
+                "blocked_messages": [index + 1 for index in blocked_history],
+                "removed_messages": [index + 1 for index in removed],
+                "detail": "Earlier messages the policy blocks were removed before the request "
+                          "reached the model (1-based positions).",
+            },
+        )
     _log_guard_calls(turn.interaction_id, inspection)
-    _log_stages(turn.interaction_id, source, inspection)
-    for name, arguments, text in tool_results:
+    for source, roles in (("input", ("user", "assistant")), ("system", ("system",)),
+                          ("tool_result", ("tool",))):
+        part = Inspection()
+        if source == "input":
+            part.merge(chain_flags)
+        for item in scanned:
+            if item.role in roles:
+                part.merge(item.inspection)
+        _log_stages(turn.interaction_id, source, part)
+    for item in tool_results:
         log_tool_event(
             interaction_id=turn.interaction_id,
             session_id=session_id,
-            tool_name=name,
-            tool_arguments=arguments,
+            tool_name=item.tool_name or "tool",
+            tool_arguments=item.tool_arguments,
             authorization="blocked" if action == "block" else "authorized",
             outcome="blocked" if action == "block" else "completed",
-            result_excerpt=text,
+            result_excerpt=item.text,
         )
 
     if action == "block":
@@ -421,7 +554,7 @@ def prepare_chat_turn(
             if client_blocked
             else "Session"
             if blocked_session
-            else "Tool result" if is_continuation else "Request"
+            else "Tool result" if tool_caused else "Request"
         )
         turn.block_message = _block_text(turn, what, reason)
         record_reply(client.client_id, session_id, conversation, chain_result.hashes, turn.block_message)
@@ -439,10 +572,15 @@ def prepare_chat_turn(
 def prepare_generate_turn(
     payload: dict[str, Any], client: ClientIdentity, display_label: str
 ) -> Optional[Turn]:
-    """Inspects a one-shot /api/generate prompt; empty prompts are model loads."""
-    prompt = payload.get("prompt")
-    if not isinstance(prompt, str) or not prompt.strip():
+    """Inspects every text field of a one-shot /api/generate request."""
+    fields = [
+        (name, payload[name])
+        for name in GENERATE_TEXT_FIELDS
+        if isinstance(payload.get(name), str) and payload[name].strip()
+    ]
+    if not fields:
         return None
+    prompt = payload.get("prompt") if isinstance(payload.get("prompt"), str) else ""
     client_blocked = touch_client(client.client_id, client.label, client.source_ip, client.app)
     session_id = f"ollama-generate-{uuid.uuid4()}"
     start_session(session_id)
@@ -455,27 +593,35 @@ def prepare_generate_turn(
         interaction_id=str(uuid.uuid4()),
         session_id=session_id,
         model=str(payload.get("model") or "unknown"),
-        prompt=prompt,
+        prompt=prompt or " ".join(value for _name, value in fields),
         settings=settings,
         use_guard=use_guard,
         policy=policy,
         conversation=[("user", " ".join(prompt.split()))],
         client_id=client.client_id,
     )
-    inspection = inspect_input(prompt, settings=settings, use_guard=use_guard)
+    # The system prompt and template are instructions, like a chat system message.
+    inspection = Inspection()
+    for name, value in fields:
+        role = "system" if name in ("system", "template") else "user"
+        inspection.merge(inspect_message(value, role=role, settings=settings, use_guard=use_guard))
     turn.risk_level = inspection.risk_level
     reason = inspection.reason("Normal interaction. No security violations detected.")
     if inspection.detection.errors:
         reason = f"{reason}; " + "; ".join(inspection.detection.errors)
     turn.reasons.append(reason)
-    action = "block" if inspection.guard_failed else policy[turn.risk_level]
+    action = "block" if inspection.failed else policy[turn.risk_level]
     if client_blocked:
         action = "block"
         reason = "This client has been blocked by a security administrator."
+    prompt_excerpt = (
+        prompt if [name for name, _value in fields] == ["prompt"]
+        else "; ".join(f"[{name}] {value}" for name, value in fields)
+    )
     log_interaction(
         interaction_id=turn.interaction_id,
         session_id=session_id,
-        prompt_excerpt=prompt,
+        prompt_excerpt=prompt_excerpt,
         risk_level=turn.risk_level,
         reason=reason,
         policy_action=action,
@@ -511,8 +657,10 @@ def review_tool_calls(
         name = str(function.get("name") or "unknown")
         arguments = function.get("arguments")
         inspection = inspect_tool_call(name, arguments, settings=turn.settings)
-        action = turn.policy[inspection.risk_level]
+        action = "block" if inspection.failed else turn.policy[inspection.risk_level]
         reason = inspection.reason(f"Tool call {name} requested; no policy violation.")
+        if inspection.detection.errors:
+            reason = f"{reason}; " + "; ".join(inspection.detection.errors)
         log_tool_event(
             interaction_id=turn.interaction_id,
             session_id=turn.session_id,
@@ -577,9 +725,24 @@ def finish_turn(turn: Turn, accumulator: Accumulator, outcome_hint: str = "") ->
         "completed",
         generation_ms,
         response_excerpt=text or (f"[tool calls: {tool_summary}]" if tool_summary else ""),
+        thinking=accumulator.thinking_text,
     )
+    output_started = time.perf_counter()
     inspection = inspect_output(
         turn.prompt, text, settings=turn.settings, use_guard=turn.use_guard
+    )
+    inspection.merge(inspect_thinking(accumulator.thinking_text, settings=turn.settings))
+    output_ms = (time.perf_counter() - output_started) * 1000
+    if turn.output_enforcement:
+        elapsed_ms += output_ms  # the client waits for this scan; otherwise it already has the reply
+    log_interaction_event(
+        turn.interaction_id,
+        "latency",
+        {
+            "input_inspection_ms": round((turn.upstream_started - turn.started) * 1000, 1),
+            "model_ms": round(generation_ms, 1),
+            "output_inspection_ms": round(output_ms, 1),
+        },
     )
     _log_guard_calls(turn.interaction_id, inspection)
     _log_stages(turn.interaction_id, "output", inspection)
@@ -749,7 +912,7 @@ async def _forward_inspected(
         "POST",
         f"{upstream_url()}/{path}",
         content=raw_body,
-        headers=_forward_headers(request.headers),
+        headers=_reencoded_headers(request.headers),
     )
     turn.upstream_started = time.perf_counter()
     accumulator = Accumulator()
@@ -806,6 +969,8 @@ async def _forward_inspected(
 
 async def _passthrough(request: Request, path: str, body: Optional[bytes] = None) -> Response:
     client = _http_client()
+    # A body passed in was parsed and re-encoded by the gateway; otherwise forward the original.
+    headers = _reencoded_headers(request.headers) if body is not None else _forward_headers(request.headers)
     if body is None:
         body = await request.body()
     upstream_request = client.build_request(
@@ -813,7 +978,7 @@ async def _passthrough(request: Request, path: str, body: Optional[bytes] = None
         f"{upstream_url()}/{path}",
         params=request.query_params,
         content=body,
-        headers=_forward_headers(request.headers),
+        headers=headers,
     )
     try:
         upstream = await client.send(upstream_request, stream=True)
@@ -830,14 +995,19 @@ async def _passthrough(request: Request, path: str, body: Optional[bytes] = None
     )
 
 
+def _refuse(path: str, error: RequestRejected) -> JSONResponse:
+    # Logged by category only: the request text is never written to the gateway log.
+    logger.warning("Refused unreadable %s request (%s)", path, error.category)
+    return JSONResponse({"error": f"AI security layer: {error}"}, status_code=400)
+
+
 async def _inspected_endpoint(request: Request, path: str, kind: str) -> Response:
-    raw_body = await request.body()
     try:
-        payload = json.loads(raw_body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return await _passthrough(request, path, raw_body)
-    if not isinstance(payload, dict):
-        return await _passthrough(request, path, raw_body)
+        payload = parse_request(await request.body(), kind)
+    except RequestRejected as error:
+        return _refuse(path, error)
+    if is_model_load(payload, kind):
+        return await _passthrough(request, path, encode(payload))
     prepare = prepare_chat_turn if kind == "chat" else prepare_generate_turn
     try:
         turn = await run_in_threadpool(prepare, payload, resolve_client(request), client_label(request))
@@ -848,11 +1018,15 @@ async def _inspected_endpoint(request: Request, path: str, kind: str) -> Respons
             status_code=503,
         )
     if turn is None:
-        return await _passthrough(request, path, raw_body)
+        return _refuse(
+            path,
+            RequestRejected("The request has no message the gateway can inspect.", "nothing_to_inspect"),
+        )
     stream = payload.get("stream", True) is not False
     if turn.block_message:
         return _synthetic_response(turn, turn.block_message, stream)
-    return await _forward_inspected(request, path, raw_body, turn, stream)
+    # Encoded after inspection: prepare_chat_turn may remove blocked history.
+    return await _forward_inspected(request, path, encode(payload), turn, stream)
 
 
 @router.post("/api/chat", include_in_schema=False)

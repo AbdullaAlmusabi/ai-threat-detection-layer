@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -15,7 +15,9 @@ from fastapi.responses import PlainTextResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.sessions import SessionMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from shieldguard.gateway import auth as gateway_auth
 from shieldguard.gateway.auth import (
     configure_authentication,
     require_admin,
@@ -29,9 +31,10 @@ from shieldguard.storage.database import (
     init_db,
     save_detector_settings,
 )
-from shieldguard.detection.detector import DetectorSettings
+
 from shieldguard.pipeline.orchestrator import run_observational_pipeline
 from shieldguard.gateway.proxy import GATEWAY_HEADER, close_http_client, router as ollama_router
+from shieldguard.hosts import allowed_hosts
 
 
 logger = logging.getLogger(__name__)
@@ -73,6 +76,9 @@ class DetectorSettingsRequest(BaseModel):
     multi_turn_lookback: int = Field(ge=1, le=10)
     pii_output_risk_level: str = Field(pattern="^(Medium|High)$")
     ml_injection: bool = False
+    ml_injection_threshold: Optional[float] = Field(default=None, ge=0, le=1)
+    allowed_tools: Optional[list[str]] = Field(default=None, max_length=50)
+    unlisted_tool_risk: Optional[str] = Field(default=None, pattern="^(Medium|High)$")
 
 
 @asynccontextmanager
@@ -104,6 +110,7 @@ app.add_middleware(
     == "true",
     domain=os.environ.get("SESSION_COOKIE_DOMAIN") or None,
 )
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts(), www_redirect=False)
 app.include_router(auth_router)
 bearer_auth = HTTPBearer(auto_error=False)
 
@@ -129,6 +136,20 @@ def require_api_token(
             detail="A valid bearer token is required.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+
+def require_gateway_admin(request: Request) -> dict[str, Any]:
+    """Admin routes on the gateway need organization sign-in (OIDC).
+
+    In local mode they are refused: the gateway port has no login, and the SOC
+    (with its own sign-in) is where administrators change settings.
+    """
+    if gateway_auth.auth_mode() == "local":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Gateway admin routes are disabled in local mode. Use the SOC dashboard.",
+        )
+    return require_admin(request)
 
 
 @app.get("/health/live", tags=["health"])
@@ -158,7 +179,7 @@ def readiness() -> dict[str, str]:
 
 @app.get("/admin/detection-settings", tags=["detection settings"])
 def read_detector_settings(
-    _admin: dict[str, Any] = Depends(require_admin),
+    _admin: dict[str, Any] = Depends(require_gateway_admin),
 ) -> dict[str, Any]:
     """Return the active detection tuning for the administrator dashboard."""
     return asdict(get_detector_settings())
@@ -167,18 +188,24 @@ def read_detector_settings(
 @app.put("/admin/detection-settings", tags=["detection settings"])
 def update_detector_settings(
     settings: DetectorSettingsRequest,
-    admin: dict[str, Any] = Depends(require_admin),
+    admin: dict[str, Any] = Depends(require_gateway_admin),
 ) -> dict[str, Any]:
     """Persist validated detection tuning and record who changed it."""
-    configured = DetectorSettings(**settings.model_dump())
-    changed_by = str(admin.get("display_name") or admin.get("user_id") or "admin")
-    save_detector_settings(configured, changed_by=changed_by)
+    # replace() keeps any setting the request leaves out (such as tool permissions).
+    values = settings.model_dump(exclude_none=True)
+    if "allowed_tools" in values:
+        values["allowed_tools"] = tuple(values["allowed_tools"])
+    try:
+        configured = replace(get_detector_settings(), **values)
+        save_detector_settings(configured, changed_by=str(admin.get("display_name") or admin.get("user_id") or "admin"))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
     return asdict(get_detector_settings())
 
 
 @app.get("/admin/detection-settings/history", tags=["detection settings"])
 def read_detector_settings_history(
-    _admin: dict[str, Any] = Depends(require_admin),
+    _admin: dict[str, Any] = Depends(require_gateway_admin),
 ) -> list[dict[str, Any]]:
     """Return recent audited detection-setting changes."""
     return get_detector_settings_history()

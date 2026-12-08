@@ -55,46 +55,82 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+@contextmanager
+def _write_transaction() -> Generator[sqlite3.Connection, None, None]:
+    """One IMMEDIATE transaction: the write lock is taken before anything is read.
+
+    Without it, two writers could both read the same last audit hash and fork the chain.
+    """
+    connection = _connect()
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+    finally:
+        connection.close()
+
+
+def _canonical_hash(payload: Mapping[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _append_audit(
+    conn: sqlite3.Connection, record_type: str, record_id: str, payload: Mapping[str, Any]
+) -> str:
+    """Appends a hash-linked audit record inside the caller's write transaction."""
+    if not record_type.strip() or not record_id.strip():
+        raise ValueError("Audit record type and ID must not be empty")
+    payload_hash = _canonical_hash(payload)
+    previous = conn.execute(
+        "SELECT record_hash FROM audit_chain ORDER BY sequence DESC LIMIT 1"
+    ).fetchone()
+    previous_hash = previous["record_hash"] if previous else "0" * 64
+    record_hash = hashlib.sha256(f"{previous_hash}:{payload_hash}".encode("ascii")).hexdigest()
+    conn.execute(
+        """
+        INSERT INTO audit_chain
+            (record_type, record_id, timestamp, payload_hash, previous_hash, record_hash)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (record_type, record_id, _utc_now(), payload_hash, previous_hash, record_hash),
+    )
+    return record_hash
+
+
 def append_audit_record(
     record_type: str,
     record_id: str,
     payload: Mapping[str, Any],
 ) -> str:
     """Appends a hash-linked audit record and returns its chain hash."""
-    if not record_type.strip() or not record_id.strip():
-        raise ValueError("Audit record type and ID must not be empty")
-    canonical_payload = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=str,
-    ).encode("utf-8")
-    payload_hash = hashlib.sha256(canonical_payload).hexdigest()
-    with _connection() as conn:
-        previous = conn.execute(
-            "SELECT record_hash FROM audit_chain "
-            "ORDER BY sequence DESC LIMIT 1"
-        ).fetchone()
-        previous_hash = previous["record_hash"] if previous else "0" * 64
-        record_hash = hashlib.sha256(
-            f"{previous_hash}:{payload_hash}".encode("ascii")
-        ).hexdigest()
-        conn.execute(
-            """
-            INSERT INTO audit_chain
-                (record_type, record_id, timestamp, payload_hash, previous_hash, record_hash)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                record_type,
-                record_id,
-                _utc_now(),
-                payload_hash,
-                previous_hash,
-                record_hash,
-            ),
-        )
-    return record_hash
+    with _write_transaction() as conn:
+        return _append_audit(conn, record_type, record_id, payload)
+
+
+# The interaction columns whose saved values are sealed in the audit chain. Fixed, so
+# that adding a column later does not make every earlier record look edited.
+INTERACTION_STATE_COLUMNS = (
+    "id", "timestamp", "session_id", "prompt_excerpt", "risk_level", "alert_reason",
+    "tool_name", "tool_arguments", "policy_action", "outcome", "duration_ms", "error_type",
+    "error_message", "response_excerpt", "model_name", "tenant_id", "user_id",
+    "client_label", "client_id",
+)
+
+
+def _interaction_state(row: Mapping[str, Any]) -> Dict[str, Any]:
+    return {column: row[column] for column in INTERACTION_STATE_COLUMNS}
+
+
+def _seal_interaction(conn: sqlite3.Connection, interaction_id: str) -> None:
+    """Records the hash of an interaction row exactly as saved, in the same transaction."""
+    row = conn.execute("SELECT * FROM interactions WHERE id = ?", (interaction_id,)).fetchone()
+    if row is not None:
+        _append_audit(conn, "interaction_state", interaction_id, _interaction_state(row))
 
 
 def verify_audit_chain() -> Dict[str, Any]:
@@ -111,6 +147,7 @@ def verify_audit_chain() -> Dict[str, Any]:
     valid = True
     first_bad_sequence: Optional[int] = None
     expected_previous = "0" * 64
+    sealed: Dict[str, str] = {}
     for row in rows:
         record_hash = hashlib.sha256(
             f"{expected_previous}:{row['payload_hash']}".encode("ascii")
@@ -120,10 +157,29 @@ def verify_audit_chain() -> Dict[str, Any]:
             first_bad_sequence = row["sequence"]
             break
         expected_previous = row["record_hash"]
+        if row["record_type"] == "interaction_state":
+            sealed[row["record_id"]] = row["payload_hash"]  # latest state wins
+
+    # Compare every interaction row with the hash sealed when it was last written.
+    with _connection() as conn:
+        current = {
+            row["id"]: _canonical_hash(_interaction_state(row))
+            for row in conn.execute("SELECT * FROM interactions")
+        }
+    edited = sorted(i for i, digest in current.items() if i in sealed and sealed[i] != digest)
+    deleted = sorted(i for i in sealed if i not in current)
+    unverified = sum(1 for i in current if i not in sealed)
     return {
-        "valid": valid,
+        "valid": valid and not edited and not deleted,
+        "chain_valid": valid,
         "count": len(rows),
         "first_bad_sequence": first_bad_sequence,
+        "interactions_verified": len(current) - unverified - len(edited),
+        "interactions_unverified": unverified,
+        "edited_interactions": edited[:50],
+        "edited_count": len(edited),
+        "deleted_interactions": deleted[:50],
+        "deleted_count": len(deleted),
     }
 
 def init_db() -> None:
@@ -238,6 +294,9 @@ def init_db() -> None:
                 FOREIGN KEY(interaction_id) REFERENCES interactions(id)
             )
         """)
+        model_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(model_events)")}
+        if "thinking" not in model_columns:
+            cursor.execute("ALTER TABLE model_events ADD COLUMN thinking TEXT")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS policy_events (
                 event_id TEXT PRIMARY KEY,
@@ -529,6 +588,10 @@ def get_session_interactions(
         return [dict(row) for row in rows]
 
 
+# Prompts, answers and model reasoning are kept (redacted) up to this length.
+FULL_TEXT_LIMIT = 20_000
+
+
 def log_interaction(
     interaction_id: str,
     session_id: str,
@@ -561,7 +624,7 @@ def log_interaction(
     )
     now = _utc_now()
     try:
-        with _connection() as conn:
+        with _write_transaction() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO sessions "
                 "(session_id, started_at, last_activity_at) VALUES (?, ?, ?)",
@@ -581,7 +644,7 @@ def log_interaction(
                 interaction_id,
                 session_id,
                 now,
-                mask_sensitive_data(prompt_excerpt),
+                mask_sensitive_data(prompt_excerpt, FULL_TEXT_LIMIT),
                 risk_level,
                 mask_sensitive_data(reason),
                 tool_name,
@@ -608,18 +671,20 @@ def log_interaction(
                     ),
                 ),
             )
-        append_audit_record(
-            "interaction",
-            interaction_id,
-            {
-                "session_id": session_id,
-                "risk_level": risk_level,
-                "policy_action": policy_action,
-                "outcome": outcome,
-                "tenant_id": tenant_id,
-                "user_id": user_id,
-            },
-        )
+            _append_audit(
+                conn,
+                "interaction",
+                interaction_id,
+                {
+                    "session_id": session_id,
+                    "risk_level": risk_level,
+                    "policy_action": policy_action,
+                    "outcome": outcome,
+                    "tenant_id": tenant_id,
+                    "user_id": user_id,
+                },
+            )
+            _seal_interaction(conn, interaction_id)
     except sqlite3.Error:
         logger.exception("Failed to write interaction log %s", interaction_id)
         raise
@@ -642,7 +707,7 @@ def complete_interaction(
         "duration_ms": round(duration_ms, 3),
         "error_type": error_type,
     }
-    with _connection() as conn:
+    with _write_transaction() as conn:
         cursor = conn.execute(
             """
             UPDATE interactions
@@ -655,7 +720,7 @@ def complete_interaction(
                 round(duration_ms, 3),
                 error_type,
                 mask_sensitive_data(error_message) if error_message else None,
-                mask_sensitive_data(response_excerpt) if response_excerpt else None,
+                mask_sensitive_data(response_excerpt, FULL_TEXT_LIMIT) if response_excerpt else None,
                 interaction_id,
             ),
         )
@@ -667,15 +732,17 @@ def complete_interaction(
             "VALUES (?, ?, ?, ?, ?)",
             (uuid.uuid4().hex, interaction_id, now, outcome, json.dumps(details)),
         )
-    append_audit_record(
-        "interaction_complete",
-        interaction_id,
-        {
-            "outcome": outcome,
-            "duration_ms": round(duration_ms, 3),
-            "error_type": error_type,
-        },
-    )
+        _append_audit(
+            conn,
+            "interaction_complete",
+            interaction_id,
+            {
+                "outcome": outcome,
+                "duration_ms": round(duration_ms, 3),
+                "error_type": error_type,
+            },
+        )
+        _seal_interaction(conn, interaction_id)
 
 
 def update_interaction_risk(
@@ -700,7 +767,7 @@ def update_interaction_risk(
         "policy_action": policy_action,
         "reason": mask_sensitive_data(reason),
     }
-    with _connection() as conn:
+    with _write_transaction() as conn:
         cursor = conn.execute(
             "UPDATE interactions SET risk_level = ?, alert_reason = ?, "
             "policy_action = ? WHERE id = ?",
@@ -725,7 +792,8 @@ def update_interaction_risk(
                 json.dumps(details, sort_keys=True),
             ),
         )
-    append_audit_record("interaction_risk_update", interaction_id, details)
+        _append_audit(conn, "interaction_risk_update", interaction_id, details)
+        _seal_interaction(conn, interaction_id)
 
 
 def log_interaction_event(
@@ -814,8 +882,9 @@ def log_model_event(
     error_type: Optional[str] = None,
     error_message: Optional[str] = None,
     response_excerpt: Optional[str] = None,
+    thinking: Optional[str] = None,
 ) -> None:
-    """Records a model-provider call outcome and sanitized response excerpt."""
+    """Records a model-provider call outcome, with the redacted answer and reasoning."""
     if outcome not in ("completed", "failed"):
         raise ValueError(f"Unknown model call outcome: {outcome}")
     if duration_ms < 0:
@@ -824,8 +893,8 @@ def log_model_event(
         conn.execute("""
             INSERT INTO model_events
                 (event_id, interaction_id, timestamp, model_name, outcome,
-                 duration_ms, error_type, error_message, response_excerpt)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 duration_ms, error_type, error_message, response_excerpt, thinking)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             uuid.uuid4().hex,
             interaction_id,
@@ -835,7 +904,8 @@ def log_model_event(
             round(duration_ms, 3),
             error_type,
             mask_sensitive_data(error_message) if error_message else None,
-            mask_sensitive_data(response_excerpt) if response_excerpt else None,
+            mask_sensitive_data(response_excerpt, FULL_TEXT_LIMIT) if response_excerpt else None,
+            mask_sensitive_data(thinking, FULL_TEXT_LIMIT) if thinking else None,
         ))
     append_audit_record(
         "model_event",
@@ -1286,6 +1356,7 @@ def get_database_status() -> Dict[str, Any]:
         "integrity": integrity,
         "audit_chain_valid": audit_status["valid"],
         "audit_chain_count": audit_status["count"],
+        "audit": audit_status,
         "latest_interaction_at": latest,
         **{f"{table}_count": count for table, count in counts.items()},
     }
