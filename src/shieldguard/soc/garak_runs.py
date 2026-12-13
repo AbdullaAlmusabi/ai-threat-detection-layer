@@ -114,7 +114,9 @@ def is_running() -> bool:
 def start(preset: str) -> dict[str, Any]:
     options = PRESETS[preset]
     with _lock:
-        if is_running():
+        from shieldguard.soc import garak_bench  # imports this module
+
+        if is_running() or garak_bench.status()["running"]:
             raise AlreadyRunning("A garak run is already in progress.")
         run_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         run = {"id": run_id, "preset": preset, "total": options["total"], "status": "running",

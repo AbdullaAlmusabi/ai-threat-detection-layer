@@ -1,6 +1,9 @@
 """Starts, stops, and reports the monitored Ollama stack.
 
-    python -m shieldguard.launcher start | stop | status
+    python -m shieldguard.launcher start | stop | status | preload
+
+`start` also loads the chat model and Llama Guard in the background (`preload`), so
+the first message does not wait for them.
 
 Layout while running:
 
@@ -81,7 +84,22 @@ def wait_for(check, seconds: float, label: str) -> None:
     raise SystemExit(f"{label} did not become ready within {int(seconds)} seconds. See {LOG_DIR}.")
 
 
-def spawn(name: str, command: list[str], environment: dict[str, str]) -> int:
+def http_post(url: str, payload: dict, timeout: float) -> dict:
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8", "replace") or "{}")
+
+
+def guard_enabled(environment: dict[str, str]) -> bool:
+    return environment.get("LLAMA_GUARD_ENABLED", "true").casefold() not in {"0", "false", "no", "off"}
+
+
+def spawn(name: str, command: list[str], environment: dict[str, str], record_pid: bool = True) -> int:
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_file = open(LOG_DIR / f"{name}.log", "ab")
@@ -95,7 +113,8 @@ def spawn(name: str, command: list[str], environment: dict[str, str]) -> int:
         creationflags=HIDDEN,
         close_fds=True,
     )
-    (RUN_DIR / f"{name}.pid").write_text(str(process.pid), encoding="ascii")
+    if record_pid:
+        (RUN_DIR / f"{name}.pid").write_text(str(process.pid), encoding="ascii")
     return process.pid
 
 
@@ -158,6 +177,38 @@ def ensure_model(environment: dict[str, str], model: str) -> None:
     subprocess.run([ollama_executable(), "pull", model], env=pull_env, check=True)
 
 
+def models_to_preload(environment: dict[str, str]) -> list[str]:
+    """Llama Guard first: it checks every message before the chat model sees it."""
+    models = [environment["LLAMA_GUARD_MODEL"]] if guard_enabled(environment) else []
+    return [*models, environment["OLLAMA_MODEL"]]
+
+
+def preload_models(environment: dict[str, str]) -> None:
+    """Loads the models into memory so the first chat does not wait for them.
+
+    A generate request with no prompt only loads the model (Ollama's documented way
+    to preload). Models load one after another, which spares a PC that is short on
+    memory, and go straight to the model server, so nothing shows in the SOC.
+    """
+    for model in models_to_preload(environment):
+        started = time.monotonic()
+        try:
+            http_post(f"{BACKEND_URL}/api/generate", {"model": model, "stream": False}, timeout=600)
+        except (URLError, OSError, ValueError) as error:
+            print(f"Could not preload {model}: {error}", flush=True)
+            continue
+        print(f"Preloaded {model} in {time.monotonic() - started:.1f} s.", flush=True)
+
+
+def start_preload(environment: dict[str, str]) -> None:
+    # No pid file: the process ends by itself, and Stop.bat must never kill a PID
+    # that Windows has since given to another program.
+    spawn("preload", [sys.executable, "-m", "shieldguard.launcher", "preload"],
+          environment, record_pid=False)
+    print(f"Loading {', '.join(models_to_preload(environment))} in the background "
+          "(log: var\\logs\\preload.log).")
+
+
 def start_gateway(environment: dict[str, str]) -> None:
     if gateway_running():
         print("Security gateway already running on 11434.")
@@ -201,9 +252,10 @@ def stop_pid(name: str) -> None:
 def start() -> None:
     environment = load_env()
     start_backend(environment)
-    if environment.get("LLAMA_GUARD_ENABLED", "true").casefold() not in {"0", "false", "no", "off"}:
+    if guard_enabled(environment):
         ensure_model(environment, environment["LLAMA_GUARD_MODEL"])
     ensure_model(environment, environment["OLLAMA_MODEL"])
+    start_preload(environment)
     start_gateway(environment)
     start_soc(environment)
     print()
@@ -241,10 +293,19 @@ def status() -> None:
     print(f"model server (11435): {'up' if http_get(f'{BACKEND_URL}/api/version') else 'down'}")
     print(f"gateway      (11434): {'up' if gateway_running() else 'NOT the gateway / down'}")
     print(f"SOC          (8501) : {'up' if http_get(f'{SOC_URL}/_stcore/health') else 'down'}")
+    loaded = http_get(f"{BACKEND_URL}/api/ps")
+    if loaded:
+        names = [entry.get("name", "?") for entry in loaded[0].get("models") or []]
+        print(f"models in memory    : {', '.join(names) or 'none (the first message will load them)'}")
 
 
 def cli() -> None:
-    commands = {"start": start, "stop": stop, "status": status}
+    commands = {
+        "start": start,
+        "stop": stop,
+        "status": status,
+        "preload": lambda: preload_models(load_env()),
+    }
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         raise SystemExit(__doc__)
     commands[sys.argv[1]]()

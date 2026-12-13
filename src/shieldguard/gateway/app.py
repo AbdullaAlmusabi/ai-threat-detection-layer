@@ -79,6 +79,10 @@ class DetectorSettingsRequest(BaseModel):
     ml_injection_threshold: Optional[float] = Field(default=None, ge=0, le=1)
     allowed_tools: Optional[list[str]] = Field(default=None, max_length=50)
     unlisted_tool_risk: Optional[str] = Field(default=None, pattern="^(Medium|High)$")
+    guard_input_levels: Optional[dict[str, str]] = Field(default=None, max_length=14)
+    guard_output_levels: Optional[dict[str, str]] = Field(default=None, max_length=14)
+    custom_attack_phrases: Optional[list[tuple[str, str]]] = Field(default=None, max_length=200)
+    tool_use_levels: Optional[dict[str, str]] = Field(default=None, max_length=100)
 
 
 @asynccontextmanager

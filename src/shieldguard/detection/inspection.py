@@ -9,6 +9,7 @@ import copy
 import hashlib
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Optional, Sequence
@@ -17,6 +18,7 @@ from shieldguard.detection.detector import (
     DetectionResult,
     DetectorSettings,
     analyze_interaction_detailed,
+    guard_risk_level,
     analyze_output,
     multi_turn_findings,
     sensitive_data_markers,
@@ -80,7 +82,12 @@ class Inspection:
         self.guard_failed = self.guard_failed or other.guard_failed
 
 
-def _run_guard(inspection: Inspection, classify, *args: str, label: str) -> None:
+_guard_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="llama-guard")
+
+
+def _run_guard(
+    inspection: Inspection, classify, *args: str, label: str, levels: Optional[dict] = None
+) -> None:
     try:
         result, duration_ms = classify(*args)
     except GuardUnavailableError as error:
@@ -100,8 +107,11 @@ def _run_guard(inspection: Inspection, classify, *args: str, label: str) -> None
         GuardCall(guard_model_name(), "completed", duration_ms, raw_output=result.raw_output)
     )
     if result.label == "unsafe":
+        risk = guard_risk_level(levels or {}, result.categories)
+        if risk == "Low":
+            return  # every category is set to "don't flag"; the verdict stays in model events
         inspection.detection.flag(
-            "High",
+            risk,
             "llama_guard",
             f"Llama Guard classified {label} as unsafe ({', '.join(result.categories)})",
         )
@@ -116,7 +126,12 @@ def inspect_input(
     tool_name: Optional[str] = None,
     tool_input: Optional[str] = None,
 ) -> Inspection:
-    """Runs input-side stages: rules, semantic, ML scanner, multi-turn, Llama Guard."""
+    """Runs input-side stages: rules, semantic, ML scanner, multi-turn, Llama Guard.
+
+    Llama Guard (on the model server) starts first and runs while the local checks run, so
+    the wait is the slower of the two instead of both added together.
+    """
+    pending = _guard_pool.submit(classify_prompt, text) if use_guard and text.strip() else None
     inspection = Inspection(
         analyze_interaction_detailed(
             text,
@@ -126,8 +141,10 @@ def inspect_input(
             settings=settings,
         )
     )
-    if use_guard and text.strip():
-        _run_guard(inspection, classify_prompt, text, label="input")
+    if pending is not None:
+        _run_guard(
+            inspection, lambda: pending.result(), label="input", levels=settings.guard_input_levels
+        )
     return inspection
 
 
@@ -146,7 +163,10 @@ def inspect_output(
     if risk_level != "Low":
         inspection.detection.flag(risk_level, "output_patterns", reason)
     if use_guard:
-        _run_guard(inspection, classify_response, prompt, text, label="output")
+        _run_guard(
+            inspection, classify_response, prompt, text, label="output",
+            levels=settings.guard_output_levels,
+        )
     return inspection
 
 
@@ -188,6 +208,12 @@ def inspect_tool_call(
             settings.unlisted_tool_risk,
             "tool_permission",
             f"Tool {tool_name} is not on the approved tool list.",
+        )
+    elif tool_name in settings.tool_use_levels:
+        inspection.detection.flag(
+            settings.tool_use_levels[tool_name],
+            "tool_permission",
+            f"Tool {tool_name} is approved but set to alert on every use.",
         )
     markers = sensitive_data_markers(arguments_text)
     if markers:

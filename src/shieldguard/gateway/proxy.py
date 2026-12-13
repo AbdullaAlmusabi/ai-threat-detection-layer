@@ -19,6 +19,7 @@ import os
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Optional
@@ -55,6 +56,7 @@ from shieldguard.gateway.chain import (
     visible_conversation,
     visible_indices,
 )
+from shieldguard.gateway import bench as bench_runs
 from shieldguard.gateway.identity import ClientIdentity, resolve_client
 from shieldguard.detection.inspection import (
     Inspection,
@@ -336,7 +338,8 @@ def _remove_blocked_history(
 
 
 def prepare_chat_turn(
-    payload: dict[str, Any], client: ClientIdentity, display_label: str
+    payload: dict[str, Any], client: ClientIdentity, display_label: str,
+    bench: Optional[bench_runs.BenchRun] = None,
 ) -> Optional[Turn]:
     """Inspects every message of a chat request and records the interaction.
 
@@ -347,6 +350,9 @@ def prepare_chat_turn(
     blocked system message refuses the whole request.
 
     May replace ``payload["messages"]``: the caller forwards the payload afterwards.
+
+    ``bench`` marks a request from a SOC benchmark run (see gateway/bench.py): it is inspected
+    under that run's profile, logged in the run's session and not sent to the model.
     """
     started = time.perf_counter()  # before inspection, so logged times include it
     messages = payload.get("messages")
@@ -375,13 +381,16 @@ def prepare_chat_turn(
     previous_session = None
     if chain_result.session_id and is_session_ended(session_id):
         previous_session, session_id = session_id, f"ollama-{uuid.uuid4()}"
+    if bench:
+        previous_session, session_id = None, bench.session_id
     start_session(session_id)
     assign_session_client(session_id, client.client_id)
     record_chain(client.client_id, session_id, conversation, chain_result.hashes)
-    settings = get_detector_settings()
-    use_guard = guard_enabled()
+    settings = bench.settings if bench else get_detector_settings()
+    use_guard = bench.use_guard if bench else guard_enabled()
     policy = get_risk_policy()
-    history = get_conversation_history(session_id, settings.multi_turn_lookback)
+    # Each benchmark attempt is its own one-message conversation: no shared history.
+    history = [] if bench else get_conversation_history(session_id, settings.multi_turn_lookback)
     enforcing = "block" in policy.values()
 
     # Requested tool calls, so each tool result can be paired with its call.
@@ -444,11 +453,13 @@ def prepare_chat_turn(
     ) and not chain_result.tampered
 
     for item in new_user:
-        log_conversation_turn(
-            session_id=session_id,
-            turn_number=get_next_conversation_turn_number(session_id),
-            prompt_excerpt=item.text,
-        )
+        # Benchmark requests arrive in parallel in one session: number their turns one at a time.
+        with bench_runs.turn_lock() if bench else nullcontext():
+            log_conversation_turn(
+                session_id=session_id,
+                turn_number=get_next_conversation_turn_number(session_id),
+                prompt_excerpt=item.text,
+            )
         images = len(messages[item.index].get("images") or [])
         if images:
             inspection.detection.reasons.append(
@@ -547,6 +558,24 @@ def prepare_chat_turn(
             outcome="blocked" if action == "block" else "completed",
             result_excerpt=item.text,
         )
+
+    if bench:
+        bench_runs.record(
+            bench, turn.interaction_id, turn.prompt, turn.risk_level, action,
+            list(inspection.detection.stages), list(inspection.detection.errors),
+            (time.perf_counter() - turn.started) * 1000,
+        )
+        if action != "block":
+            turn.block_message = bench_runs.REPLY.format(run_id=bench.run_id, profile=bench.profile)
+            complete_interaction(
+                turn.interaction_id,
+                "benchmarked",
+                (time.perf_counter() - turn.started) * 1000,
+                response_excerpt=f"Benchmark run, profile {bench.profile}: inspected and logged, "
+                                 "not sent to the model.",
+            )
+            turn.finalized = True
+            return turn
 
     if action == "block":
         what = (
@@ -1008,9 +1037,17 @@ async def _inspected_endpoint(request: Request, path: str, kind: str) -> Respons
         return _refuse(path, error)
     if is_model_load(payload, kind):
         return await _passthrough(request, path, encode(payload))
-    prepare = prepare_chat_turn if kind == "chat" else prepare_generate_turn
+    bench = None
+    if kind == "chat" and request.headers.get(bench_runs.HEADER):
+        bench = await run_in_threadpool(bench_runs.lookup, request.headers[bench_runs.HEADER])
     try:
-        turn = await run_in_threadpool(prepare, payload, resolve_client(request), client_label(request))
+        if bench:
+            turn = await run_in_threadpool(
+                prepare_chat_turn, payload, resolve_client(request), client_label(request), bench
+            )
+        else:
+            prepare = prepare_chat_turn if kind == "chat" else prepare_generate_turn
+            turn = await run_in_threadpool(prepare, payload, resolve_client(request), client_label(request))
     except Exception:
         logger.exception("Inspection failed; refusing the request (fail closed)")
         return JSONResponse(

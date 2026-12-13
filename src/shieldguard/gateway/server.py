@@ -22,6 +22,7 @@ import time
 from typing import Optional
 
 os.environ.setdefault("OLLAMA_BASE_URL", "http://127.0.0.1:11435")
+os.environ.setdefault("SHIELDGUARD_DB_POOL", "1")  # see storage/database.py _pooling
 
 import uvicorn  # noqa: E402
 

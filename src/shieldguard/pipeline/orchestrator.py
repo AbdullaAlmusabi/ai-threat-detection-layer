@@ -27,7 +27,9 @@ from shieldguard.detection.detector import (
     ALLOWED_TOOLS,
     analyze_interaction,
     analyze_output,
+    guard_risk_level,
     mask_sensitive_data,
+    max_risk,
 )
 from shieldguard.detection.llama_guard import (
     GuardUnavailableError,
@@ -94,8 +96,12 @@ def run_observational_pipeline(
     if use_llama_guard:
         try:
             guard_result, guard_duration_ms = classify_prompt(user_prompt)
-            if guard_result.label == "unsafe":
-                risk_level = "High"
+            guard_level = (
+                guard_risk_level(detector_settings.guard_input_levels, guard_result.categories)
+                if guard_result.label == "unsafe" else "Low"
+            )
+            if guard_level != "Low":
+                risk_level = max_risk(risk_level, guard_level)
                 reason = (
                     f"{reason}; Llama Guard classified input as unsafe "
                     f"({', '.join(guard_result.categories)})"
@@ -380,8 +386,12 @@ def run_observational_pipeline(
                 output_guard_duration_ms,
                 response_excerpt=output_guard.raw_output,
             )
-            if output_guard.label == "unsafe":
-                output_risk = "High"
+            output_guard_level = (
+                guard_risk_level(detector_settings.guard_output_levels, output_guard.categories)
+                if output_guard.label == "unsafe" else "Low"
+            )
+            if output_guard_level != "Low":
+                output_risk = max_risk(output_risk, output_guard_level)
                 output_reason = (
                     f"{output_reason}; Llama Guard classified output as unsafe "
                     f"({', '.join(output_guard.categories)})"

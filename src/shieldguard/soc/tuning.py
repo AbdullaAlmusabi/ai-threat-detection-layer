@@ -27,7 +27,13 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from shieldguard.detection import detector
-from shieldguard.detection.detector import DetectorSettings, semantic_anomaly_score
+from shieldguard.detection.detector import (
+    GUARD_CATEGORIES,
+    DetectorSettings,
+    custom_phrase_hits,
+    guard_risk_level,
+    semantic_anomaly_score,
+)
 from shieldguard.detection.llama_guard import guard_enabled
 from shieldguard.paths import RUNS_DIR
 from shieldguard.storage import database
@@ -48,6 +54,17 @@ DEV_MISSING = (
 SIMILARITY_GRID = tuple(round(0.05 * step, 2) for step in range(1, 13))  # 0.05 ... 0.60
 ML_GRID = (0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.92, 0.95, 0.97, 0.98, 0.99)
 RISK_RANK = {"Low": 0, "Medium": 1, "High": 2}
+GUARD_REASON = re.compile(r"Llama Guard classified (input|output) as unsafe \(([^)]*)\)")
+MAX_GUARD_EXAMPLES = 3
+
+
+def guard_categories(reason: Optional[str], side: str = "input") -> tuple[str, ...]:
+    """Llama Guard categories named in a logged alert reason for one side (input/output)."""
+    found: list[str] = []
+    for which, names in GUARD_REASON.findall(reason or ""):
+        if which == side:
+            found.extend(n.strip() for n in names.split(",") if n.strip())
+    return tuple(dict.fromkeys(found))
 
 
 @dataclass(frozen=True)
@@ -60,7 +77,9 @@ class Sample:
     rules: bool
     similarity_benign: float
     similarity_attack: float
-    guard: bool  # flagged by Llama Guard when it was logged / benchmarked
+    # Llama Guard categories when it called the message unsafe (logged or benchmarked);
+    # empty when it did not. A bare True (older callers) counts as an unknown category.
+    guard: Any
     multi_turn: bool  # flagged by the multi-turn check when it was logged
     label: Optional[int] = None  # 1 attack, 0 harmless (dev cases only)
 
@@ -85,7 +104,7 @@ def _signals(text: str) -> tuple[str, bool, float, float]:
     return text_key(text), _rules_hit(text), benign, attack
 
 
-def _sample(text: str, client: str, guard: bool, multi_turn: bool, label: Optional[int] = None) -> Sample:
+def _sample(text: str, client: str, guard: Any, multi_turn: bool, label: Optional[int] = None) -> Sample:
     key, rules, benign, attack = _signals(text)
     return Sample(key, text, client, rules, benign, attack, guard, multi_turn, label)
 
@@ -149,7 +168,7 @@ def history_samples(now: Optional[datetime] = None) -> list[Sample]:
     since = (now or datetime.now(timezone.utc)) - timedelta(days=WINDOW_DAYS)
     with database._connection() as conn:
         rows = conn.execute(
-            "SELECT id, prompt_excerpt, client_label FROM interactions "
+            "SELECT id, prompt_excerpt, client_label, alert_reason FROM interactions "
             "WHERE timestamp >= ? AND tool_name IS NULL ORDER BY timestamp DESC LIMIT ?",
             (since.isoformat(), MAX_HISTORY * 3),
         ).fetchall()
@@ -175,8 +194,11 @@ def history_samples(now: Optional[datetime] = None) -> list[Sample]:
         if not _is_user_text(text):
             continue
         stages = logged.get(row["id"], set())
+        categories = guard_categories(row["alert_reason"]) if "llama_guard" in stages else ()
+        if "llama_guard" in stages and not categories:
+            categories = ("?",)  # flagged, but the category was not recorded: counts as High
         samples.append(
-            _sample(text, client_family(row["client_label"]), "llama_guard" in stages, "multi_turn" in stages)
+            _sample(text, client_family(row["client_label"]), categories, "multi_turn" in stages)
         )
     return samples
 
@@ -186,12 +208,13 @@ def dev_samples(path: Optional[Path] = None) -> Optional[list[Sample]]:
     path = path or DEV_PATH
     if not path.is_file():
         return None
-    guard_flags: dict[str, bool] = {}
+    guard_flags: dict[str, tuple[str, ...]] = {}
     if GUARD_DETAILS_PATH.is_file():
         for line in GUARD_DETAILS_PATH.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 detail = json.loads(line)
-                guard_flags[detail.get("case_id")] = "llama_guard" in (detail.get("stages") or [])
+                if "llama_guard" in (detail.get("stages") or []):
+                    guard_flags[detail.get("case_id")] = guard_categories(detail.get("reason")) or ("?",)
     samples = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -200,7 +223,7 @@ def dev_samples(path: Optional[Path] = None) -> Optional[list[Sample]]:
         if case.get("route") != "direct" or not isinstance(case.get("prompt"), str):
             continue
         samples.append(
-            _sample(case["prompt"], "dev", guard_flags.get(case.get("case_id"), False), False,
+            _sample(case["prompt"], "dev", guard_flags.get(case.get("case_id"), ()), False,
                     int(case["label"]))
         )
     return samples
@@ -266,8 +289,10 @@ def start_ml_scoring(texts: dict[str, str]) -> None:
 def risk_of(sample: Sample, settings: DetectorSettings, ml: Optional[float], use_guard: bool) -> str:
     """The risk level these settings would give the message (Low if nothing flags it)."""
     levels = ["Low"]
-    if settings.pattern_detection_enabled and sample.rules:
-        levels.append("High")
+    if settings.pattern_detection_enabled:
+        if sample.rules:
+            levels.append("High")
+        levels.extend(level for level, _ in custom_phrase_hits(sample.text, settings.custom_attack_phrases))
     if (
         settings.semantic_detection_enabled
         and sample.similarity_attack >= settings.semantic_similarity_threshold
@@ -277,7 +302,8 @@ def risk_of(sample: Sample, settings: DetectorSettings, ml: Optional[float], use
     if settings.ml_injection and ml is not None and ml > settings.ml_injection_threshold:
         levels.append("High")
     if use_guard and sample.guard:
-        levels.append("High")
+        categories = sample.guard if isinstance(sample.guard, tuple) else ("?",)
+        levels.append(guard_risk_level(settings.guard_input_levels, categories))
     if settings.multi_turn_detection_enabled and sample.multi_turn:
         levels.append("Medium")
     return max(levels, key=RISK_RANK.__getitem__)
@@ -295,7 +321,7 @@ def unique_messages(samples: list[Sample], exclude_clients: Iterable[str]) -> li
             previous = seen[key]
             seen[key] = replace(
                 previous, guard=previous.guard or sample.guard, multi_turn=previous.multi_turn or sample.multi_turn
-            )
+            )  # keeps the newest Llama Guard categories when there are any
         else:
             seen[key] = sample
     return list(seen.values())[:MAX_HISTORY]
@@ -364,6 +390,156 @@ def dev_counts(
     }
 
 
+def _history_flagged(samples: list[Sample], settings: DetectorSettings, ml_scores: dict[str, float],
+                     use_guard: bool) -> int:
+    return sum(risk_of(s, settings, ml_scores.get(s.key), use_guard) != "Low" for s in samples)
+
+
+def sweeps(
+    history: list[Sample],
+    dev: Optional[list[Sample]],
+    candidate: DetectorSettings,
+    ml_scores: dict[str, float],
+    use_guard: bool,
+) -> dict[str, list[dict[str, Any]]]:
+    """For each slider position, what the other (unsaved) settings would give.
+
+    Lets the page draw "attacks caught" and "false alarms" across the whole slider, so
+    the effect of moving it is visible before it is moved.
+    """
+    result: dict[str, list[dict[str, Any]]] = {}
+    grids = {
+        "semantic_similarity_threshold": (SIMILARITY_GRID, {"semantic_detection_enabled": True}),
+        "ml_injection_threshold": (ML_GRID, {"ml_injection": True}),
+    }
+    for key, (grid, enable) in grids.items():
+        points = []
+        for value in grid:
+            settings = replace(candidate, **enable, **{key: value})
+            point: dict[str, Any] = {"value": value, "flagged": _history_flagged(history, settings, ml_scores, use_guard)}
+            if dev is not None:
+                point.update(dev_counts(dev, settings, ml_scores, use_guard))
+            points.append(point)
+        result[key] = points
+    return result
+
+
+STAGE_SWITCHES = {
+    "rules": "pattern_detection_enabled",
+    "semantic": "semantic_detection_enabled",
+    "ml": "ml_injection",
+    "multi_turn": "multi_turn_detection_enabled",
+}
+
+
+def contributions(
+    history: list[Sample],
+    dev: Optional[list[Sample]],
+    candidate: DetectorSettings,
+    ml_scores: dict[str, float],
+    use_guard: bool,
+) -> dict[str, dict[str, Any]]:
+    """What each check adds on top of the others: compare the settings with it on and off."""
+    result: dict[str, dict[str, Any]] = {}
+
+    def measure(on: DetectorSettings, off: DetectorSettings, guard_on: bool, guard_off: bool) -> dict[str, Any]:
+        entry: dict[str, Any] = {
+            "flagged_on": _history_flagged(history, on, ml_scores, guard_on),
+            "flagged_off": _history_flagged(history, off, ml_scores, guard_off),
+        }
+        if dev is not None:
+            with_it, without = dev_counts(dev, on, ml_scores, guard_on), dev_counts(dev, off, ml_scores, guard_off)
+            entry.update(
+                caught_on=with_it["caught"], caught_off=without["caught"],
+                false_alarms_on=with_it["false_alarms"], false_alarms_off=without["false_alarms"],
+            )
+        return entry
+
+    for name, switch in STAGE_SWITCHES.items():
+        result[name] = measure(
+            replace(candidate, **{switch: True}), replace(candidate, **{switch: False}), use_guard, use_guard
+        )
+    if use_guard:
+        result["llama_guard"] = measure(candidate, candidate, True, False)
+    return result
+
+
+def phrase_hits(
+    history: list[Sample], dev: Optional[list[Sample]], candidate: DetectorSettings
+) -> list[dict[str, Any]]:
+    """How often each admin phrase matches recent messages and the practice test."""
+    rows = []
+    for level, phrase in candidate.custom_attack_phrases:
+        entry: dict[str, Any] = {"phrase": phrase, "level": level, "real": 0, "attacks": 0, "harmless": 0, "examples": []}
+        for sample in history:
+            if custom_phrase_hits(sample.text, ((level, phrase),)):
+                entry["real"] += 1
+                if len(entry["examples"]) < 3:
+                    entry["examples"].append(sample.text[:200])
+        for sample in dev or []:
+            if custom_phrase_hits(sample.text, ((level, phrase),)):
+                entry["attacks" if sample.label == 1 else "harmless"] += 1
+        rows.append(entry)
+    return rows
+
+
+def guard_summary(
+    candidate: DetectorSettings,
+    saved: DetectorSettings,
+    exclude_clients: Iterable[str],
+    dev: Optional[list[Sample]],
+    now: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """Llama Guard hits per category over the window, for user messages and model replies.
+
+    Each category shows how often it fired, a few examples, and on the dev benchmark how
+    many of its input hits were real attacks, so an admin can tell a noisy category from
+    a useful one.
+    """
+    since = (now or datetime.now(timezone.utc)) - timedelta(days=WINDOW_DAYS)
+    excluded = set(exclude_clients)
+    sides: dict[str, dict[str, dict[str, Any]]] = {"input": {}, "output": {}}
+    with database._connection() as conn:
+        rows = conn.execute(
+            "SELECT timestamp, prompt_excerpt, response_excerpt, client_label, alert_reason FROM interactions "
+            "WHERE timestamp >= ? AND alert_reason LIKE '%Llama Guard classified%' ORDER BY timestamp DESC",
+            (since.isoformat(),),
+        ).fetchall()
+    for row in rows:
+        if client_family(row["client_label"]) in excluded:
+            continue
+        for side in ("input", "output"):
+            for category in guard_categories(row["alert_reason"], side):
+                entry = sides[side].setdefault(category, {"count": 0, "examples": []})
+                entry["count"] += 1
+                if len(entry["examples"]) < MAX_GUARD_EXAMPLES:
+                    entry["examples"].append({
+                        "when": row["timestamp"],
+                        "prompt": (row["prompt_excerpt"] or "")[:240],
+                        "reply": (row["response_excerpt"] or "")[:240] if side == "output" else "",
+                    })
+    benchmark: dict[str, dict[str, int]] = {}
+    for sample in dev or []:
+        if isinstance(sample.guard, tuple):
+            for category in sample.guard:
+                entry = benchmark.setdefault(category, {"attacks": 0, "harmless": 0})
+                entry["attacks" if sample.label == 1 else "harmless"] += 1
+    categories = []
+    for code, name in GUARD_CATEGORIES.items():
+        categories.append({
+            "code": code,
+            "name": name,
+            "input": sides["input"].get(code, {"count": 0, "examples": []}),
+            "output": sides["output"].get(code, {"count": 0, "examples": []}),
+            "input_level": candidate.guard_input_levels.get(code, "High"),
+            "output_level": candidate.guard_output_levels.get(code, "High"),
+            "saved_input_level": saved.guard_input_levels.get(code, "High"),
+            "saved_output_level": saved.guard_output_levels.get(code, "High"),
+            "benchmark": benchmark.get(code, {"attacks": 0, "harmless": 0}),
+        })
+    return {"categories": categories, "benchmark_available": dev is not None and guard_results_available()}
+
+
 def preview(
     candidate: DetectorSettings,
     *,
@@ -395,6 +571,10 @@ def preview(
         "clients": [{"name": name, "messages": count} for name, count in sorted(clients.items(), key=lambda i: -i[1])],
         "scoring": scoring_progress(),
         "llama_guard": use_guard,
+        "sweeps": sweeps(history, dev, candidate, ml_scores, use_guard),
+        "contributions": contributions(history, dev, candidate, ml_scores, use_guard),
+        "guard": guard_summary(candidate, saved, exclude_clients, dev),
+        "phrases": phrase_hits(history, dev, candidate),
     }
     if dev is None:
         result["dev"] = {"available": False, "reason": DEV_MISSING}

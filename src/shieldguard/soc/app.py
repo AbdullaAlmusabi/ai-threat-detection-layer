@@ -28,11 +28,13 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from shieldguard.hosts import allowed_hosts
 from shieldguard.paths import SOC_STATIC_DIR
-from shieldguard.soc import garak_runs, tuning
+from shieldguard.soc import garak_bench, garak_runs, tuning
 from shieldguard.storage import database
 from shieldguard.soc.analytics import session_activity_status
-from shieldguard.detection.detector import ml_injection_status
+from shieldguard.detection.detector import BUILT_IN_ATTACK_PATTERNS, GUARD_CATEGORIES, ml_injection_status
 from shieldguard.detection.llama_guard import guard_enabled, guard_model_name
+from shieldguard.detection.inspection import inspect_tool_call
+from shieldguard.detection.tool_catalog import TOOL_CATALOG, TOOL_CATEGORIES
 
 STATIC_DIR = SOC_STATIC_DIR
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "http://127.0.0.1:11434").rstrip("/")
@@ -470,7 +472,12 @@ def config(_admin: dict = Depends(require_admin)) -> dict[str, Any]:
         "policy": database.get_risk_policy(),
         "detection": asdict(database.get_detector_settings()),
         "ml_scanner": {"available": available, "error": error},
-        "llama_guard": {"enabled": guard_enabled(), "model": guard_model_name()},
+        "llama_guard": {
+            "enabled": guard_enabled(),
+            "model": guard_model_name(),
+            "categories": GUARD_CATEGORIES,
+        },
+        "built_in_attack_patterns": list(BUILT_IN_ATTACK_PATTERNS),
         "policy_history": database.get_policy_history(50),
         "detection_history": database.get_detector_settings_history(50),
     }
@@ -512,6 +519,10 @@ class DetectionUpdate(BaseModel):
     ml_injection_threshold: Optional[float] = Field(default=None, ge=0, le=1)
     allowed_tools: Optional[list[str]] = Field(default=None, max_length=50)
     unlisted_tool_risk: Optional[str] = Field(default=None, pattern="^(Medium|High)$")
+    guard_input_levels: Optional[dict[str, str]] = Field(default=None, max_length=14)
+    guard_output_levels: Optional[dict[str, str]] = Field(default=None, max_length=14)
+    custom_attack_phrases: Optional[list[tuple[str, str]]] = Field(default=None, max_length=200)
+    tool_use_levels: Optional[dict[str, str]] = Field(default=None, max_length=100)
 
 
 class TuningRequest(BaseModel):
@@ -524,6 +535,10 @@ class TuningRequest(BaseModel):
     ml_injection_threshold: Optional[float] = Field(default=None, ge=0, le=1)
     pattern_detection_enabled: Optional[bool] = None
     multi_turn_detection_enabled: Optional[bool] = None
+    guard_input_levels: Optional[dict[str, str]] = Field(default=None, max_length=14)
+    guard_output_levels: Optional[dict[str, str]] = Field(default=None, max_length=14)
+    custom_attack_phrases: Optional[list[tuple[str, str]]] = Field(default=None, max_length=200)
+    tool_use_levels: Optional[dict[str, str]] = Field(default=None, max_length=100)
     exclude_clients: list[str] = Field(default_factory=list, max_length=50)
 
 
@@ -540,10 +555,165 @@ def tuning_preview(request: TuningRequest, _admin: dict = Depends(require_write)
     return tuning.preview(candidate, exclude_clients=exclude)
 
 
+class BenchRequest(TuningRequest):
+    """A benchmark run: the profile, plus the tuning page's (possibly unsaved) settings."""
+
+    profile: str = Field(pattern="^[ABC]$")
+
+
+@app.post("/api/bench/run")
+def bench_run(request: BenchRequest, admin: dict = Depends(require_write)) -> dict[str, Any]:
+    """Starts garak against the gateway under profile A, B or C (1,112 prompts, a few minutes)."""
+    values = request.model_dump(exclude_none=True)
+    values.pop("exclude_clients", None)
+    profile = values.pop("profile")
+    try:
+        candidate = replace(database.get_detector_settings(), **values)
+        database.validate_detector_settings(candidate)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    if monitoring_status()["state"] != "active":
+        raise HTTPException(409, "The gateway is not running. Run Start.bat first.")
+    try:
+        run = garak_bench.start(profile, candidate)
+    except garak_bench.AlreadyRunning as error:
+        raise HTTPException(409, str(error)) from error
+    database.append_audit_record(
+        "garak_benchmark", run["run_id"],
+        {"profile": profile, "started_by": str(admin.get("display_name", "admin"))},
+    )
+    return run
+
+
+@app.post("/api/bench/stop")
+def bench_stop(_admin: dict = Depends(require_write)) -> dict[str, bool]:
+    return {"stopped": garak_bench.stop()}
+
+
+@app.get("/api/bench")
+def bench_status(_admin: dict = Depends(require_admin)) -> dict[str, Any]:
+    reports = garak_bench.list_reports()
+    return {
+        "status": garak_bench.status(),
+        "profiles": garak_bench.PROFILES,
+        "probes": [{**p, "docs": garak_bench.docs_url(p["probe"])} for p in garak_bench.PROBES],
+        "plan": garak_bench.plan(),
+        "latest": garak_bench.latest_by_profile(reports),
+        "runs": [
+            {k: r.get(k) for k in ("run_id", "profile", "label", "finished_at", "seconds", "within_deadline",
+                                   "sent", "caught", "attacks", "false_alarms", "harmless", "f1", "session_id")}
+            for r in reports
+        ],
+    }
+
+
+@app.get("/api/bench/{run_id}")
+def bench_report(run_id: str, _admin: dict = Depends(require_admin)) -> dict[str, Any]:
+    report = garak_bench.get_report(run_id)
+    if report is None:
+        raise HTTPException(404, "No such benchmark run")
+    return report
+
+
+@app.get("/api/bench/{run_id}/report")
+def bench_report_html(run_id: str, _admin: dict = Depends(require_admin)) -> Response:
+    report = garak_bench.get_report(run_id)
+    if report is None:
+        raise HTTPException(404, "No such benchmark run")
+    compare = garak_bench.latest_by_profile(garak_bench.list_reports())
+    compare[report["profile"]] = report
+    return Response(
+        garak_bench.report_html(report, compare),
+        media_type="text/html",
+        headers={"Content-Disposition": f'attachment; filename="shieldguard-benchmark-{run_id}-{report["profile"]}.html"'},
+    )
+
+
 @app.post("/api/tuning/auto")
 def tuning_auto(request: TuningRequest, _admin: dict = Depends(require_write)) -> dict[str, Any]:
     """Suggests thresholds for the admin to review and save. Never saves."""
     return tuning.auto_tune(exclude_clients=request.exclude_clients)
+
+
+TOOL_WINDOW_DAYS = 30
+
+
+@app.get("/api/tools")
+def tools(_admin: dict = Depends(require_admin)) -> dict[str, Any]:
+    """The tool catalog plus what the gateway has seen of each tool in the last 30 days.
+
+    Tool calls are what the model asked for (outcome "requested" or "blocked"); results
+    are what a client sent back after running a tool (outcome "completed").
+    """
+    since = (datetime.now(timezone.utc) - timedelta(days=TOOL_WINDOW_DAYS)).isoformat()
+    usage: dict[str, dict[str, Any]] = {}
+    for row in _rows(
+        "SELECT tool_name, outcome, authorization, timestamp, interaction_id, tool_arguments, result_excerpt "
+        "FROM tool_events WHERE timestamp >= ? ORDER BY timestamp DESC",
+        (since,),
+    ):
+        entry = usage.setdefault(
+            row["tool_name"],
+            {"calls": 0, "blocked": 0, "results": 0, "last_used": None, "recent": []},
+        )
+        if row["outcome"] == "completed":
+            entry["results"] += 1
+        else:
+            entry["calls"] += 1
+        if row["authorization"] == "blocked":
+            entry["blocked"] += 1
+        entry["last_used"] = entry["last_used"] or row["timestamp"]
+        if len(entry["recent"]) < 5:
+            entry["recent"].append({
+                "when": row["timestamp"],
+                "interaction_id": row["interaction_id"],
+                "kind": "result" if row["outcome"] == "completed" else "call",
+                "blocked": row["authorization"] == "blocked",
+                "arguments": (row["tool_arguments"] or "")[:300],
+                "note": (row["result_excerpt"] or "")[:300],
+            })
+    return {
+        "window_days": TOOL_WINDOW_DAYS,
+        "categories": TOOL_CATEGORIES,
+        "catalog": TOOL_CATALOG,
+        "usage": usage,
+    }
+
+
+class ToolTest(BaseModel):
+    """A made-up tool call to run through the gateway's real check, with unsaved settings."""
+
+    model_config = ConfigDict(extra="forbid")
+    tool_name: str = Field(min_length=1, max_length=64)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    allowed_tools: list[str] = Field(default_factory=list, max_length=50)
+    tool_use_levels: dict[str, str] = Field(default_factory=dict, max_length=100)
+    unlisted_tool_risk: str = Field(default="High", pattern="^(Medium|High)$")
+
+
+@app.post("/api/tools/test")
+def tools_test(test: ToolTest, _admin: dict = Depends(require_write)) -> dict[str, Any]:
+    """Runs a pretend tool call through inspect_tool_call. Nothing is logged or saved."""
+    try:
+        settings = replace(
+            database.get_detector_settings(),
+            allowed_tools=tuple(dict.fromkeys(t.strip() for t in test.allowed_tools if t.strip())),
+            tool_use_levels=test.tool_use_levels,
+            unlisted_tool_risk=test.unlisted_tool_risk,
+        )
+        database.validate_detector_settings(settings)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    inspection = inspect_tool_call(test.tool_name, test.arguments, settings=settings)
+    policy = database.get_risk_policy()
+    action = "block" if inspection.failed else policy[inspection.risk_level]
+    return {
+        "risk_level": inspection.risk_level,
+        "action": action,
+        "reasons": inspection.detection.reasons,
+        "errors": inspection.detection.errors,
+        "stages": inspection.detection.stages,
+    }
 
 
 @app.put("/api/policy")

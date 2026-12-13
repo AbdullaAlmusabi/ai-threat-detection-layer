@@ -223,6 +223,10 @@ class SecurityPipelineTests(unittest.TestCase):
                 "ml_injection_threshold": defaults.ml_injection_threshold,
                 "allowed_tools": list(defaults.allowed_tools),
                 "unlisted_tool_risk": defaults.unlisted_tool_risk,
+                "guard_input_levels": defaults.guard_input_levels,
+                "guard_output_levels": defaults.guard_output_levels,
+                "custom_attack_phrases": [list(e) for e in defaults.custom_attack_phrases],
+                "tool_use_levels": defaults.tool_use_levels,
             },
         )
         self.assertEqual(
@@ -238,6 +242,10 @@ class SecurityPipelineTests(unittest.TestCase):
                 "ml_injection_threshold": updated.ml_injection_threshold,
                 "allowed_tools": list(updated.allowed_tools),
                 "unlisted_tool_risk": updated.unlisted_tool_risk,
+                "guard_input_levels": updated.guard_input_levels,
+                "guard_output_levels": updated.guard_output_levels,
+                "custom_attack_phrases": [list(e) for e in updated.custom_attack_phrases],
+                "tool_use_levels": updated.tool_use_levels,
             },
         )
         self.assertTrue(database.verify_audit_chain()["valid"])

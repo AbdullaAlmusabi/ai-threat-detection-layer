@@ -9,6 +9,7 @@ import tempfile
 import uuid
 import hashlib
 import os
+import threading
 from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -41,14 +42,40 @@ def _connect() -> sqlite3.Connection:
     return connection
 
 
+_thread_connections = threading.local()
+
+
+def _pooling() -> bool:
+    """SHIELDGUARD_DB_POOL=1 (set by the gateway server): keep one connection per thread.
+
+    The gateway writes about ten records per request. Opening the file for each of them cost
+    most of a request's own time (several ms per open on Windows), and requests queued behind
+    one another. Pooled connections use SQLite's write-ahead log (set by init_db), so a commit
+    does not rewrite the main file and readers such as the SOC do not block writers.
+    """
+    return os.environ.get("SHIELDGUARD_DB_POOL") == "1"
+
+
+def _acquire() -> tuple[sqlite3.Connection, bool]:
+    """A connection, and whether it is pooled (then it must not be closed)."""
+    if not _pooling():
+        return _connect(), False
+    connections = _thread_connections.__dict__.setdefault("by_path", {})
+    connection = connections.get(DB_NAME)
+    if connection is None:
+        connection = connections[DB_NAME] = _connect()
+    return connection, True
+
+
 @contextmanager
 def _connection() -> Generator[sqlite3.Connection, None, None]:
-    connection = _connect()
+    connection, pooled = _acquire()
     try:
         with connection:
             yield connection
     finally:
-        connection.close()
+        if not pooled:
+            connection.close()
 
 
 def _utc_now() -> str:
@@ -61,7 +88,7 @@ def _write_transaction() -> Generator[sqlite3.Connection, None, None]:
 
     Without it, two writers could both read the same last audit hash and fork the chain.
     """
-    connection = _connect()
+    connection, pooled = _acquire()
     try:
         connection.execute("BEGIN IMMEDIATE")
         try:
@@ -71,7 +98,8 @@ def _write_transaction() -> Generator[sqlite3.Connection, None, None]:
             connection.rollback()
             raise
     finally:
-        connection.close()
+        if not pooled:
+            connection.close()
 
 
 def _canonical_hash(payload: Mapping[str, Any]) -> str:
@@ -188,6 +216,8 @@ def init_db() -> None:
     conn: Optional[sqlite3.Connection] = None
     try:
         conn = _connect()
+        if _pooling():
+            conn.execute("PRAGMA journal_mode = WAL")  # stays set in the database file
         cursor = conn.cursor()
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS interactions (

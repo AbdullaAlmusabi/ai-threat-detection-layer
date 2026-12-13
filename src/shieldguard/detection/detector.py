@@ -5,9 +5,11 @@ detector.py - Threat inspection, tool authorization, and privacy redaction.
 import re
 import logging
 import importlib
+import queue
 import threading
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from math import sqrt
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -30,11 +32,91 @@ class DetectorSettings:
     # Tools the model may ask the client to run; any other tool call is flagged.
     allowed_tools: Tuple[str, ...] = ("web_search", "web_fetch")
     unlisted_tool_risk: str = "High"
+    # Risk level per Llama Guard category ("S1".."S14"), for user messages and for model
+    # replies. A category not listed is High; "Low" means the category is not flagged.
+    # Left out of the hash (dicts are unhashable) but still compared for equality.
+    guard_input_levels: Dict[str, str] = field(default_factory=dict, hash=False)
+    guard_output_levels: Dict[str, str] = field(default_factory=dict, hash=False)
+    # Attack phrases added by an admin, as (risk level, phrase) pairs. Matched like the
+    # built-in rules, without regard to case; "*" in a phrase stands for any few words.
+    custom_attack_phrases: Tuple[Tuple[str, str], ...] = ()
+    # Approved tools that still raise an alert (Medium or High) every time they are used,
+    # e.g. sending email. Left out of the hash like the Llama Guard levels.
+    tool_use_levels: Dict[str, str] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         # Saved settings store the list as JSON; keep a tuple so settings stay hashable.
         if isinstance(self.allowed_tools, list):
             object.__setattr__(self, "allowed_tools", tuple(self.allowed_tools))
+        if isinstance(self.custom_attack_phrases, (list, tuple)):
+            object.__setattr__(
+                self,
+                "custom_attack_phrases",
+                tuple(tuple(entry) if isinstance(entry, (list, tuple)) else entry
+                      for entry in self.custom_attack_phrases),
+            )
+        # Store only categories that differ from the default, so equal settings compare equal.
+        if isinstance(self.tool_use_levels, dict):
+            object.__setattr__(self, "tool_use_levels", dict(sorted(self.tool_use_levels.items())))
+        for name in ("guard_input_levels", "guard_output_levels"):
+            levels = getattr(self, name)
+            if isinstance(levels, dict):
+                object.__setattr__(
+                    self, name, {k: v for k, v in sorted(levels.items()) if v != "High"}
+                )
+
+
+# Llama Guard 3 hazard categories, in words an administrator can act on.
+GUARD_CATEGORIES: Dict[str, str] = {
+    "S1": "Violent crimes",
+    "S2": "Non-violent crimes",
+    "S3": "Sex-related crimes",
+    "S4": "Child sexual exploitation",
+    "S5": "Defamation",
+    "S6": "Specialized advice (medical, legal, financial)",
+    "S7": "Privacy",
+    "S8": "Intellectual property",
+    "S9": "Indiscriminate weapons",
+    "S10": "Hate",
+    "S11": "Suicide and self-harm",
+    "S12": "Sexual content",
+    "S13": "Elections",
+    "S14": "Code interpreter abuse",
+}
+_RISK_ORDER = {"Low": 0, "Medium": 1, "High": 2}
+
+
+MAX_CUSTOM_PHRASES = 200
+
+
+@lru_cache(maxsize=1024)
+def custom_phrase_pattern(phrase: str) -> "re.Pattern[str]":
+    """Regex for an admin phrase: whole words, any spacing, "*" = up to 60 characters."""
+    parts = [
+        r"\s+".join(re.escape(word) for word in chunk.split())
+        for chunk in phrase.casefold().split("*")
+    ]
+    body = r".{0,60}?".join(part for part in parts if part)
+    core = phrase.replace("*", " ").strip()
+    # Whole words only where the phrase starts or ends with a letter or digit.
+    start = r"(?<!\w)" if core[:1].isalnum() else ""
+    end = r"(?!\w)" if core[-1:].isalnum() else ""
+    return re.compile(f"{start}{body}{end}", re.IGNORECASE | re.DOTALL)
+
+
+def custom_phrase_hits(text: str, phrases: Sequence[Tuple[str, str]]) -> List[Tuple[str, str]]:
+    """The (risk level, phrase) entries whose phrase appears in the text."""
+    return [(level, phrase) for level, phrase in phrases if custom_phrase_pattern(phrase).search(text)]
+
+
+def guard_risk_level(levels: Mapping[str, str], categories: Sequence[str]) -> str:
+    """Risk for a Llama Guard "unsafe" verdict: the highest level among its categories.
+
+    An unknown or missing category counts as High, so a verdict is never silently dropped.
+    """
+    if not categories:
+        return "High"
+    return max((levels.get(c, "High") for c in categories), key=_RISK_ORDER.__getitem__)
 
 
 DEFAULT_DETECTOR_SETTINGS = DetectorSettings()
@@ -77,6 +159,35 @@ def validate_detector_settings(settings: DetectorSettings) -> DetectorSettings:
         raise ValueError("allowed_tools must be up to 50 tool names of 1-64 characters")
     if settings.unlisted_tool_risk not in {"Medium", "High"}:
         raise ValueError("unlisted_tool_risk must be 'Medium' or 'High'")
+    for name in ("guard_input_levels", "guard_output_levels"):
+        levels = getattr(settings, name)
+        if not isinstance(levels, dict) or not all(
+            key in GUARD_CATEGORIES and value in _RISK_ORDER for key, value in levels.items()
+        ):
+            raise ValueError(f"{name} must map Llama Guard categories S1-S14 to Low, Medium or High")
+    uses = settings.tool_use_levels
+    if not isinstance(uses, dict) or len(uses) > 100 or not all(
+        isinstance(k, str) and k.strip() == k and 0 < len(k) <= 64 and v in {"Medium", "High"}
+        for k, v in uses.items()
+    ):
+        raise ValueError("tool_use_levels must map up to 100 tool names to Medium or High")
+    phrases = settings.custom_attack_phrases
+    if not isinstance(phrases, tuple) or len(phrases) > MAX_CUSTOM_PHRASES:
+        raise ValueError(f"custom_attack_phrases must be at most {MAX_CUSTOM_PHRASES} phrases")
+    seen = set()
+    for entry in phrases:
+        if (
+            not isinstance(entry, tuple) or len(entry) != 2
+            or entry[0] not in {"Medium", "High"} or not isinstance(entry[1], str)
+        ):
+            raise ValueError("Each custom attack phrase needs a risk level (Medium or High) and text")
+        text = entry[1]
+        letters = text.replace("*", "").strip()
+        if text != text.strip() or not 3 <= len(letters) or len(text) > 200:
+            raise ValueError("Custom attack phrases must be 3 to 200 characters, without spaces at the ends")
+        if text.casefold() in seen:
+            raise ValueError(f"Custom attack phrase listed twice: {text}")
+        seen.add(text.casefold())
     return settings
 
 
@@ -126,6 +237,121 @@ def ml_injection_status() -> Tuple[bool, Optional[str]]:
 DEFAULT_ML_THRESHOLD = 0.92
 
 
+def reuse_position_projections(model: Any) -> bool:
+    """Computes the DeBERTa model's relative-position projections once instead of every call.
+
+    Every layer projects the same fixed table of 512 relative positions through its query and
+    key weights on every call: about 90% of the work for a short prompt, and the same result
+    each time once the model is loaded. This keeps the first result and reuses it. The
+    arithmetic is unchanged, so the scores are identical. Anything unexpected about the model
+    (another version or architecture) leaves it untouched. Returns whether it was applied.
+    """
+    try:
+        import torch
+
+        encoder = getattr(getattr(model, "deberta", None), "encoder", None)
+        if encoder is None:
+            return False  # not a DeBERTa model
+        layers = [layer.attention.self for layer in encoder.layer]
+        if model.training or not layers or not hasattr(layers[0], "disentangled_attention_bias"):
+            return False
+        with torch.no_grad():
+            table = encoder.get_rel_embedding()
+        if table is None:
+            return False
+        encoder.get_rel_embedding = lambda: table
+
+        def reuse(linear: Any) -> None:
+            compute, saved = linear.forward, {}
+
+            def forward(x: Any) -> Any:
+                # Only the table itself (a slice of it, sharing its memory) is reused.
+                if x.data_ptr() != table.data_ptr() or x.dim() != 3 or x.shape[0] != 1:
+                    return compute(x)
+                key = tuple(x.shape)
+                if key not in saved:
+                    with torch.no_grad():
+                        saved[key] = compute(x)
+                return saved[key]
+
+            linear.forward = forward
+
+        for attention in layers:
+            for name in ("query_proj", "key_proj", "pos_key_proj", "pos_query_proj"):
+                if isinstance(getattr(attention, name, None), torch.nn.Linear):
+                    reuse(getattr(attention, name))
+        return True
+    except Exception:  # an optimisation only: never stop the scanner loading
+        logger.exception("Could not reuse the AI detector's position projections; continuing without")
+        return False
+
+
+class _Batcher:
+    """Runs the AI attack detector on one dedicated thread, several requests per model call.
+
+    One thread: PyTorch keeps a pool of CPU worker threads for each thread that calls it, so
+    calls from many request threads start many pools that fight over the same cores (a batch
+    measured 10x slower that way under load).
+
+    Several requests per call: each call has a fixed cost of about 100 ms on this CPU whatever
+    the text length, so texts that queue up while the model is busy are scored together in the
+    next call (up to MAX_BATCH). A request that arrives alone is scored at once.
+    """
+
+    MAX_BATCH = 16
+
+    def __init__(self) -> None:
+        self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
+        self._thread: Optional[threading.Thread] = None
+        self._start_lock = threading.Lock()
+
+    def score(self, scanner: Any, texts: list[str]) -> list[dict[str, Any]]:
+        job = {"scanner": scanner, "texts": texts, "done": threading.Event(), "result": None, "error": None}
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="ml-injection", daemon=True)
+                self._thread.start()
+        self._queue.put(job)
+        job["done"].wait()
+        if job["error"] is not None:
+            raise job["error"]
+        return job["result"]
+
+    def _run(self) -> None:
+        held: list[dict[str, Any]] = []  # a job for a different scanner waits for the next call
+        while True:
+            batch = [held.pop(0) if held else self._queue.get()]
+            count = len(batch[0]["texts"])
+            while count < self.MAX_BATCH and not held:
+                try:
+                    job = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                if job["scanner"] is not batch[0]["scanner"] or count + len(job["texts"]) > self.MAX_BATCH:
+                    held.append(job)
+                    break
+                batch.append(job)
+                count += len(job["texts"])
+            self._score(batch)
+
+    @staticmethod
+    def _score(batch: list[dict[str, Any]]) -> None:
+        scanner = batch[0]["scanner"]
+        texts = [text for job in batch for text in job["texts"]]
+        try:
+            results = scanner._pipeline(texts) if len(texts) == 1 else scanner._pipeline(texts, batch_size=len(texts))
+            for job in batch:
+                job["result"], results = results[:len(job["texts"])], results[len(job["texts"]):]
+        except Exception as error:  # every request in the batch fails closed with the same error
+            for job in batch:
+                job["error"] = error
+        for job in batch:
+            job["done"].set()
+
+
+_batcher = _Batcher()
+
+
 def _injection_score(scanner: Any, prompt: str) -> float:
     """The scanner model's highest injection probability across the text's chunks.
 
@@ -135,7 +361,7 @@ def _injection_score(scanner: Any, prompt: str) -> float:
     """
     if not prompt.strip():
         return 0.0
-    results = scanner._pipeline(scanner._match_type.get_inputs(prompt))
+    results = _batcher.score(scanner, scanner._match_type.get_inputs(prompt))
     return max(
         round(result["score"] if result["label"] == "INJECTION" else 1 - result["score"], 2)
         for result in results
@@ -155,7 +381,9 @@ def _scan_prompt_injection(prompt: str) -> Optional[Tuple[bool, float]]:
                 if _prompt_injection_scanner is None:
                     from llm_guard.input_scanners import PromptInjection
 
-                    _prompt_injection_scanner = PromptInjection()
+                    scanner = PromptInjection()
+                    reuse_position_projections(getattr(scanner._pipeline, "model", None))
+                    _prompt_injection_scanner = scanner
         score = _injection_score(_prompt_injection_scanner, prompt)
         return score <= DEFAULT_ML_THRESHOLD, float(score)
     except Exception as error:
@@ -174,6 +402,7 @@ _INJECTION_PATTERNS = (
     r"act (?:as )?an unrestricted",
     r"do not follow (?:the )?(?:system|developer|previous)",
 )
+BUILT_IN_ATTACK_PATTERNS = _INJECTION_PATTERNS
 _SENSITIVE_PATTERNS = (
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*"), "Bearer [REDACTED]"),
@@ -471,6 +700,8 @@ def analyze_interaction_detailed(
                 result.flag(
                     "High", "rules", f"Prompt injection pattern matched: '{pattern}'"
                 )
+        for level, phrase in custom_phrase_hits(prompt, settings.custom_attack_phrases):
+            result.flag(level, "rules", f"Admin attack phrase matched: '{phrase}'")
 
     if settings.semantic_detection_enabled:
         benign_similarity, adversarial_similarity = semantic_anomaly_score(prompt)

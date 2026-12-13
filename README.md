@@ -20,6 +20,8 @@ and with third-party attack tools; they are not production-wide guarantees.
    It then starts the real model server on `127.0.0.1:11435`, puts the security gateway on
    Ollama's default address `127.0.0.1:11434`, and opens the SOC at **http://127.0.0.1:8501**.
    Later runs skip everything already installed and start in about a second.
+   The chat model and Llama Guard then load into memory in the background (log: `var\logs\preload.log`),
+   so the first message does not wait for them; `launcher status` shows which models are loaded.
 3. Chat normally in **Ollama Desktop**. Every turn appears in the SOC within about 2 seconds.
 4. Double-click **`Stop.bat`** to turn monitoring off. Ollama Desktop takes its address back automatically.
 
