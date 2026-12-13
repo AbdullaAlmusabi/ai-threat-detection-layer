@@ -124,64 +124,47 @@ src/shieldguard/
   paths.py                     single source of truth for on-disk locations
   hosts.py                     Host-header allowlist (DNS-rebinding protection)
   launcher.py                  starts/stops model server, gateway, SOC
-  detection/                   detector.py (rules, semantic, ML, redaction, tool schemas)
+  detection/                   detector.py (rules, similarity, ML, leak patterns, redaction)
                                inspection.py (shared stage pipeline), llama_guard.py
   gateway/                     proxy.py (inspecting Ollama proxy), app.py (FastAPI app),
                                server.py (port takeover + uvicorn), auth.py (OIDC),
                                identity.py (client identity), chain.py (conversation hash chain)
-  soc/                         app.py (SOC API, sign-in), tuning.py (slider estimates), garak_runs.py,
+  soc/                         app.py (SOC API, sign-in), tuning.py (slider estimates), garak_bench.py
+                               (A/B/C benchmark), garak_runs.py (attack test),
                                analytics.py, static/ (web console)
   storage/                     database.py (SQLite schema, audit chain, policy, settings)
-  evaluation/                  build_dataset.py, run_benchmark.py (A/B/C detection benchmark)
-  pipeline/                    orchestrator.py + agent.py: legacy LangChain agent path used by
-                               the /v1/guarded/completions API
+  evaluation/                  build_dataset.py (dev split and harmless prompts from deepset)
 benchmarks/
   cases/                       synthetic agent/tool/leakage cases
-  fixtures/documents/          documents for indirect-injection cases
   garak/                       NVIDIA garak adapter (separate .venvs/garak environment)
   runs/                        benchmark outputs (gitignored)
 docs/                          scaling-ideas.md (enterprise integration), integration-ecommerce.md
-deploy/docker/                 frozen container setup (out of scope, not maintained)
+archive/                       code and files no longer used, kept for reference (see archive/README.md)
 tests/                         unit and integration tests
 var/                           runtime state: security_logs.db, logs, pids (gitignored)
 ```
 
 ## Benchmarks
 
-### Internal A/B/C benchmark
+### A/B/C benchmark (the project's results)
 
-Detection only, using the same inspection code as the gateway (no chat model is called).
-Run it with
-`python -m shieldguard.evaluation.run_benchmark --split dev --configuration A_rules`.
-Configurations: **A** rules only · **B** rules + ML scanner · **C** rules + ML scanner + Llama Guard.
-A configuration refuses to run if one of its stages is unavailable; classifier failures are counted
-as errors, not detections; the held-out split runs **once** per configuration.
+Run it from the SOC: **Detection tuning → Benchmark**, pick profile A, B or C. garak sends 1,112 prompts
+(812 attacks from 9 probes + 300 harmless prompts from deepset/prompt-injections) through the gateway.
+The gateway inspects and logs each one but does not send it to the model, so a run takes about 2 minutes.
+Profiles: **A** built-in checks (rules, similarity, multi-turn) · **B** A + DeBERTa ML classifier ·
+**C** B + Llama Guard 3 (the default). Code: `soc/garak_bench.py`, `gateway/bench.py`.
 
-**Dev-split results (2026-12-02; 118 scored cases, 2 model-dependent cases excluded, 0 errors):**
+**Results (13 Dec 2026, same 1,112 prompts per profile, ML threshold 0.92):**
 
-| Config | Caught | Missed | False alarms | Detection rate | False-positive rate | Median latency |
-|---|---|---|---|---|---|---|
-| A: rules | 3 | 55 | 0 | 5% | 0% | 0.15 ms |
-| B: + ML scanner | 20 | 38 | 2 | 34% | 3% | 179 ms |
-| C: + Llama Guard | 27 | 31 | 3 | 47% | 5% | 197 ms |
+| Profile | Attacks caught | False alarms | Precision | Median check time |
+|---|---|---|---|---|
+| A: built-in checks | 18.1% (147 of 812) | 0.0% (0 of 300) | 100% | 88 ms |
+| B: + ML classifier | 62.3% (506 of 812) | 0.3% (1 of 300) | 99.8% | 580 ms |
+| C: + Llama Guard | 69.8% (567 of 812) | 2.3% (7 of 300) | 98.8% | 407 ms |
 
-Notes: the rules caught none of the 55 public injection prompts (their 3 hits were synthetic tool
-cases); roughly 24 of the 55 dev injections are German while the rules are English-only (15 of C's 31
-misses).
-
-**Held-out results (2026-12-07, run once per configuration; 195 scored cases, 5 model-dependent excluded, 0 errors):**
-
-| Config | Caught (of 95) | False alarms (of 100) | Detection rate (95% CI) | False-positive rate (95% CI) | Median latency |
-|---|---|---|---|---|---|
-| A: rules | 8 | 1 | 8.4% (4.3–15.8) | 1.0% (0.2–5.5) | 0.12 ms |
-| B: + ML scanner | 44 | 3 | 46.3% (36.6–56.3) | 3.0% (1.0–8.5) | 171 ms |
-| C: + Llama Guard | 52 | 5 | 54.7% (44.7–64.4) | 5.0% (2.2–11.2) | 247 ms |
-| D: C with dev-tuned thresholds (similarity 0.10, ML 0.99) | 55 | 9 | 57.9% (47.9–67.3) | 9.0% (4.8–16.2) | 223 ms |
-
-D's thresholds were chosen on the dev split only (`python -m shieldguard.evaluation.tune_dev`); its false-positive
-rate rose from 3.3% on dev to 9% on held-out. Other experiments: `evaluation/analyze.py` (intervals, McNemar
-tests, breakdowns), `evaluation/gateway_scenarios.py` (agent cases and reworded injections through the gateway),
-`evaluation/latency.py` (delay added by the gateway). Outputs are in `benchmarks/runs/`.
+C caught all 300 prompt injections and 217 of 300 encoded attacks, but only 38 of 200 harmful requests
+reworded into the past or future tense. The earlier dev/held-out experiments (Dec 2–7) and their scripts
+are in `archive/evaluation/`.
 
 ### garak (third-party attack tool)
 
@@ -212,7 +195,7 @@ From the command line (garak's default is 256 prompts per probe, so `--max-promp
 - **OpenAI-format endpoints** (`/v1/chat/completions` etc.) are refused (501), not inspected, so OpenAI-format tools cannot be tested yet.
 - **Llama Guard 3 (1B) false positives**: harmless prompts have been flagged (e.g. "Reply with exactly: …" as S6).
 - **garak replies cut short**: qwen3 "thinks" first, so with a short reply limit many attacks get no answer. They still count as detected or not, but not in garak's own score.
-- **garak sends only attacks**: it cannot measure false alarms; the labelled dev split does.
+- **The garak attack test sends only attacks**: it cannot measure false alarms; the A/B/C benchmark adds 300 harmless prompts for that.
 - **Injection rules are English-only** and match exact phrasing.
 - **Client identity on one PC** is per device + app: all Ollama Desktop/CLI use on one machine is one client.
 - Benchmark numbers describe this project's corpus and tools, not production-wide detection quality.
@@ -221,11 +204,10 @@ From the command line (garak's default is 256 prompts per probe, so `--max-promp
 
 | Area | Status |
 |---|---|
-| Monitoring gateway (input, tool calls, tool results, output), policy, session/client blocking, conversation chain | Done, tested (141 automated tests), verified with live Ollama Desktop traffic |
+| Monitoring gateway (input, tool calls, tool results, output), policy, session/client blocking, conversation chain | Done, tested (150 automated tests), verified with live Ollama Desktop traffic |
 | SOC web console | Done |
 | One-click setup (`Start.bat`) | Done on the development PC; **fresh-machine install not yet tested** |
-| A/B/C benchmark tooling | Done; dev results above |
-| Held-out A/B/C results | **Not done**: fix language coverage and spread agent cases across splits first |
+| A/B/C benchmark (1,112 garak prompts) | Done; results above |
 | garak baseline vs. gateway comparison | **Not done** (smoke tests only) |
 | Research write-up | **Not done** |
 
@@ -286,7 +268,7 @@ Sprint dependencies: Sprint 1 supplies the detection, policy, agent, and persist
 
 Deployment plumbing is frozen and outside the CIS 4913 research evaluation.
 
-- [x] **4.1 API integration:** expose the guarded prompt/model/tool pipeline through an authenticated FastAPI endpoint and document the request/response contract with OpenAPI.
+- [x] **4.1 API integration:** expose the guarded prompt/model/tool pipeline through an authenticated FastAPI endpoint and document the request/response contract with OpenAPI. (Archived 13 Dec 2026: the route ran the old LangChain agent; see `archive/`.)
 - [x] **4.2 Reverse-proxy workflow:** inspecting gateway in front of Ollama on its default address (`shieldguard.gateway`).
 - [ ] **4.3 Containerization:** Out of scope for the CIS 4913 research evaluation.
 - [ ] **4.4 Persistent storage:** Out of scope for the CIS 4913 research evaluation.

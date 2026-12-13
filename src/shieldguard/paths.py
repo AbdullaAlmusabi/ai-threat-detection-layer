@@ -3,10 +3,10 @@
 Repository layout:
 
     src/shieldguard/      application code (this package)
-    benchmarks/           test cases, fixture documents, external benchmark adapters
+    benchmarks/           test cases and the garak adapter
     benchmarks/runs/      benchmark outputs (gitignored)
     var/                  runtime state: telemetry database, logs, pid files (gitignored)
-    deploy/               frozen container deployment files
+    archive/              code and files no longer used (see archive/README.md)
 """
 
 import os
@@ -22,7 +22,6 @@ DEFAULT_DATABASE = VAR_DIR / "security_logs.db"
 
 BENCHMARKS_DIR = PROJECT_ROOT / "benchmarks"
 CASES_DIR = BENCHMARKS_DIR / "cases"
-FIXTURE_DOCUMENTS_DIR = BENCHMARKS_DIR / "fixtures" / "documents"
 RUNS_DIR = BENCHMARKS_DIR / "runs"
 
 SOC_STATIC_DIR = PACKAGE_DIR / "soc" / "static"

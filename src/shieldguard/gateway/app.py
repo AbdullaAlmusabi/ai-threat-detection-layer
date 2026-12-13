@@ -1,18 +1,15 @@
-"""Guarded API gateway: inspecting Ollama proxy, admin API, and health checks."""
+"""Gateway app: the inspecting Ollama proxy, admin API, and health checks."""
 
-import hmac
 import logging
 import os
 import secrets
 import sqlite3
-import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, replace
 from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse, Response
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.sessions import SessionMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -25,14 +22,12 @@ from shieldguard.gateway.auth import (
 )
 from shieldguard.storage.database import (
     check_database_integrity,
-    end_session,
     get_detector_settings,
     get_detector_settings_history,
     init_db,
     save_detector_settings,
 )
 
-from shieldguard.pipeline.orchestrator import run_observational_pipeline
 from shieldguard.gateway.proxy import GATEWAY_HEADER, close_http_client, router as ollama_router
 from shieldguard.hosts import allowed_hosts
 
@@ -43,25 +38,6 @@ _session_secret = (
     or os.environ.get("API_AUTH_TOKEN")
     or secrets.token_urlsafe(48)
 )
-
-
-class CompletionRequest(BaseModel):
-    """Input contract for a single guarded model interaction."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    prompt: str = Field(min_length=1, max_length=20_000)
-    session_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
-    tenant_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
-    user_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
-
-
-class CompletionResponse(BaseModel):
-    """Guarded interaction result and correlation identifiers."""
-
-    interaction_id: str
-    session_id: str
-    result: str
 
 
 class DetectorSettingsRequest(BaseModel):
@@ -97,7 +73,7 @@ app = FastAPI(
     title="AI Threat Detection Gateway",
     version="1.0.0",
     description=(
-        "Inspecting Ollama-compatible gateway with guarded completions and admin APIs."
+        "Inspecting Ollama-compatible gateway with admin and health APIs."
     ),
     lifespan=lifespan,
 )
@@ -116,30 +92,6 @@ app.add_middleware(
 )
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts(), www_redirect=False)
 app.include_router(auth_router)
-bearer_auth = HTTPBearer(auto_error=False)
-
-
-def require_api_token(
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_auth),
-) -> None:
-    """Reject requests unless a configured bearer token matches."""
-    expected_token = os.environ.get("API_AUTH_TOKEN")
-    if not expected_token:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="API authentication is not configured.",
-        )
-
-    if (
-        credentials is None
-        or credentials.scheme.casefold() != "bearer"
-        or not hmac.compare_digest(credentials.credentials, expected_token)
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="A valid bearer token is required.",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
 
 
 def require_gateway_admin(request: Request) -> dict[str, Any]:
@@ -225,59 +177,6 @@ def ollama_root() -> PlainTextResponse:
 def ollama_head() -> Response:
     """Support the HEAD probe used by Ollama CLI clients."""
     return Response(status_code=status.HTTP_200_OK)
-
-
-@app.post(
-    "/v1/guarded/completions",
-    response_model=CompletionResponse,
-    tags=["guarded completions"],
-    dependencies=[Depends(require_api_token)],
-)
-def create_guarded_completion(
-    request: CompletionRequest,
-) -> CompletionResponse:
-    """Run the prompt through pre-model, tool-execution, and output guardrails."""
-    if not request.prompt.strip():
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="prompt must contain non-whitespace text.",
-        )
-    for field_name in ("session_id", "tenant_id", "user_id"):
-        value = getattr(request, field_name)
-        if value is not None and not value.strip():
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"{field_name} must contain non-whitespace text.",
-            )
-
-    interaction_id = str(uuid.uuid4())
-    session_id = request.session_id or str(uuid.uuid4())
-    pipeline_arguments = {
-        "user_prompt": request.prompt,
-        "session_id": session_id,
-        "tenant_id": request.tenant_id,
-        "user_id": request.user_id,
-        "interaction_id": interaction_id,
-    }
-
-    result = run_observational_pipeline(**pipeline_arguments)
-
-    return CompletionResponse(
-        interaction_id=interaction_id,
-        session_id=session_id,
-        result=result,
-    )
-
-
-@app.post(
-    "/v1/sessions/{session_id}/close",
-    tags=["sessions"],
-    dependencies=[Depends(require_api_token)],
-)
-def close_session(session_id: str) -> dict[str, str]:
-    """Mark a caller-managed session as ended."""
-    end_session(session_id)
-    return {"session_id": session_id, "status": "ended"}
 
 
 @app.middleware("http")
