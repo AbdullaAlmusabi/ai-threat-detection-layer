@@ -227,6 +227,3 @@ benchmarks/runs/
 .venvs/
 benchmarks/garak/reports/
 
-# Personal Claude Code settings
-.claude/settings.local.json
-.claude/plan-status.js
